@@ -1,0 +1,330 @@
+﻿#Requires -Version 5.1
+<#
+    Проверка моста на настоящей Windows — в GitHub Actions (windows-latest).
+
+    Зачем: песочница разработки на Linux не умеет PowerShell. Без этого теста
+    ошибки класса «PowerShell прочитал двоеточие как имя диска», «нет BOM»,
+    «скрытый файл не перезаписывается», «($null | Out-String).TrimEnd() падает»
+    доезжают до пользователя. Здесь всё это ловится до мержа.
+
+    Что проверяется:
+      1. разбор файлов настоящим парсером PowerShell 5.1 (не tree-sitter);
+      2. .bat: без BOM, CRLF, первая строка @echo off, только ASCII;
+      3. функции ядра напрямую (dot-source из AST): Reply, Write-Text -Hidden,
+         Get-MapEntries, Expand-Placeholders, Quote-Arg, Out-Text, Invoke-Child;
+      4. сквозной прогон шагов через CLI: ps, python, exec, file (utf8 и 1251),
+         download и оба вида плагинов;
+      5. провал шага останавливает задачу и даёт ненулевой код;
+      6. status / plugins / stop запускаются и возвращают 0.
+
+    Логи job-а на GitHub бывают недоступны, поэтому каждая проблема печатается
+    ещё и как аннотация `::error title=win_smoke::` — она приходит в check-run и
+    читается через API (gh api repos/.../check-runs/<id>/annotations).
+
+    Запуск: powershell -File tools/win_smoke.ps1   (5.1 или 7)
+#>
+
+$ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$script:BridgePath = Join-Path $RepoRoot 'bridge\bridge.ps1'
+$script:SmokeOk = Join-Path $RepoRoot 'tests\smoke.json'
+$script:SmokeBad = Join-Path $RepoRoot 'tests\smoke-fail.json'
+$script:TmpRoot = Join-Path $RepoRoot 'tests\tmp'
+
+$script:Passed = 0
+$script:Failed = 0
+$script:FailureList = New-Object System.Collections.ArrayList
+$script:DiagList = New-Object System.Collections.ArrayList
+
+function Pass($Text) {
+    Write-Host ('  [ok]   ' + $Text) -ForegroundColor Green
+    $script:Passed++
+}
+
+function Sub($Text, $Max) {
+    $flat = ([string]$Text -replace "`r?`n", ' // ')
+    if ($flat.Length -gt $Max) { $flat = $flat.Substring(0, $Max) + '...' }
+    return $flat
+}
+
+# GitHub показывает не больше 10 аннотаций-ошибок на шаг, поэтому провалы
+# копятся и уходят одной аннотацией в конце — иначе хвост списка теряется.
+function Fail($Text) {
+    $flat = ([string]$Text -replace "`r?`n", ' | ')
+    Write-Host ('  [FAIL] ' + $flat) -ForegroundColor Red
+    $null = $script:FailureList.Add($flat)
+    $script:Failed++
+}
+
+function Diag($Label, $Text) {
+    $null = $script:DiagList.Add($Label + ': ' + (Sub $Text 1200))
+}
+
+function Section($Text) {
+    Write-Host ''
+    Write-Host ('=== ' + $Text) -ForegroundColor Cyan
+    Write-Host ('::notice title=win_smoke::' + $Text)
+}
+
+function Check-Syntax {
+    Section 'разбор настоящим парсером PowerShell'
+    $files = @($script:BridgePath)
+    $plugins = Join-Path $RepoRoot 'plugins'
+    if (Test-Path $plugins) {
+        $files += @(Get-ChildItem $plugins -Recurse -Filter '*.ps1' -ErrorAction SilentlyContinue |
+                    ForEach-Object { $_.FullName })
+    }
+    if ($PSCommandPath) { $files += @($PSCommandPath) }
+    foreach ($file in $files) {
+        if (-not $file -or -not (Test-Path $file)) { Fail ('нет файла: ' + $file); continue }
+        $errors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$null, [ref]$errors)
+        if ($errors -and $errors.Count -gt 0) {
+            foreach ($e in $errors) {
+                Fail ('{0}:{1}: {2}' -f (Split-Path $file -Leaf), $e.Extent.StartLineNumber, $e.Message)
+            }
+        } else {
+            Pass ('разбирается: ' + (Split-Path $file -Leaf))
+        }
+    }
+}
+
+function Check-Bats {
+    Section 'bat-файлы'
+    $bats = @(Get-ChildItem $RepoRoot -Filter '*.bat' -ErrorAction SilentlyContinue)
+    if ($bats.Count -eq 0) { Fail 'не найдено ни одного .bat'; return }
+    foreach ($bat in $bats) {
+        $bytes = [IO.File]::ReadAllBytes($bat.FullName)
+        $problems = @()
+        if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+            $problems += 'BOM (cmd его не понимает)'
+        }
+        $text = [Text.Encoding]::UTF8.GetString($bytes)
+        if ($text -notmatch "`r`n") { $problems += 'нет CRLF' }
+        if (-not $text.StartsWith('@echo off')) { $problems += 'первая строка не @echo off' }
+        if ($text -match '[^\x00-\x7F]') { $problems += 'есть не-ASCII' }
+        if ($problems.Count -gt 0) { Fail ('{0}: {1}' -f $bat.Name, ($problems -join ', ')) }
+        else { Pass $bat.Name }
+    }
+}
+
+function Get-BridgeFunctionAst {
+    <# Разбираем bridge.ps1 и отдаём определения функций. Само подключение
+       делается в области видимости скрипта: если подключить внутри функции,
+       функции исчезнут вместе с её областью, и Check-* их не увидят. #>
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:BridgePath, [ref]$null, [ref]$null)
+    return @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))
+}
+
+function Check-CoreFunctions {
+    try {
+        $r = Reply 'ok' 'готово' @{ extra = 1 }
+        if ($r.status -eq 'ok' -and $r.extra -eq 1 -and $r.output -eq 'готово') { Pass 'Reply' }
+        else { Fail 'Reply: неверная форма ответа' }
+    } catch { Fail ('Reply: ' + $_.Exception.Message) }
+
+    try {
+        $f = Join-Path $script:HomeDir 'hidden.txt'
+        Write-Text -Path $f -Text 'первый' -Hidden
+        $attrs = [IO.File]::GetAttributes($f)
+        $isHidden = (($attrs -band [IO.FileAttributes]::Hidden) -eq [IO.FileAttributes]::Hidden)
+        if ($isHidden -and ((Read-Text $f) -eq 'первый')) { Pass 'скрытый файл: пишется и читается' }
+        else { Fail ('скрытый файл: hidden={0}, содержимое="{1}"' -f $isHidden, (Read-Text $f)) }
+        Write-Text -Path $f -Text 'второй' -Hidden
+        if ((Read-Text $f) -eq 'второй') { Pass 'скрытый файл: перезапись' } else { Fail 'скрытый файл: перезапись не сработала' }
+    } catch { Fail ('скрытый файл: ' + $_.Exception.Message) }
+
+    try {
+        $fromHash = @(Get-MapEntries @{ a = 1; b = 2 }) | Sort-Object { $_.name }
+        $fromObject = @(Get-MapEntries ([pscustomobject]@{ a = 1; b = 2 })) | Sort-Object { $_.name }
+        if ($fromHash.Count -eq 2 -and $fromObject.Count -eq 2 -and
+            $fromHash[0].name -eq 'a' -and $fromObject[1].value -eq 2) { Pass 'Get-MapEntries: hashtable и PSCustomObject' }
+        else { Fail ('Get-MapEntries: hashtable={0}, object={1} (нужно по 2)' -f $fromHash.Count, $fromObject.Count) }
+    } catch { Fail ('Get-MapEntries: ' + $_.Exception.Message) }
+
+    try {
+        if ((Quote-Arg 'a b') -eq '"a b"') { Pass 'Quote-Arg: пробел в кавычках' } else { Fail ('Quote-Arg: ' + (Quote-Arg 'a b')) }
+        if ((Quote-Arg 'plain') -eq 'plain') { Pass 'Quote-Arg: простое слово без кавычек' } else { Fail ('Quote-Arg: ' + (Quote-Arg 'plain')) }
+    } catch { Fail ('Quote-Arg: ' + $_.Exception.Message) }
+
+    try {
+        if ((Out-Text $null) -eq '') { Pass 'Out-Text: null -> пустая строка' } else { Fail 'Out-Text: null не дал пустую строку' }
+        if ((Out-Text 'x') -eq 'x') { Pass 'Out-Text: строка как есть' } else { Fail 'Out-Text: строка исказилась' }
+    } catch { Fail ('Out-Text: ' + $_.Exception.Message) }
+
+    try {
+        $spec = [pscustomobject]@{ action = 'exec'; file = '{dir}/x.exe'; args = @('{text}') }
+        $step = [pscustomobject]@{ action = 'demo'; text = 'hi' }
+        $inner = Expand-Placeholders $spec $step 'C:\plug'
+        if ($inner['file'] -eq 'C:\plug/x.exe' -and @($inner['args'])[0] -eq 'hi') { Pass 'Expand-Placeholders: {dir} и поле шага' }
+        else { Fail ('Expand-Placeholders: file={0} args={1}' -f $inner['file'], (@($inner['args']) -join ',')) }
+    } catch { Fail ('Expand-Placeholders: ' + $_.Exception.Message) }
+
+    try {
+        $run = Invoke-Child -File 'cmd.exe' -Arguments '/c echo hello' -TimeoutSec 30
+        if ($run.code -eq 0 -and $run.out -match 'hello') { Pass 'Invoke-Child: код возврата и вывод' }
+        else { Fail ('Invoke-Child: code={0} out="{1}"' -f $run.code, $run.out) }
+    } catch { Fail ('Invoke-Child: ' + $_.Exception.Message) }
+
+    try {
+        $started = Get-Date
+        $run = Invoke-Child -File 'cmd.exe' -Arguments '/c ping -n 6 127.0.0.1 >nul' -TimeoutSec 1
+        $seconds = [int]((Get-Date) - $started).TotalSeconds
+        if ($run.timedout -and $seconds -lt 10) { Pass ('Invoke-Child: таймаут сработал за ' + $seconds + ' с') }
+        else { Fail ('Invoke-Child: таймаут не сработал (timedout={0}, {1} с)' -f $run.timedout, $seconds) }
+    } catch { Fail ('Invoke-Child таймаут: ' + $_.Exception.Message) }
+}
+
+function Invoke-BridgeCli {
+    <# Мост запускаем отдельным процессом: exit внутри него не должен убивать тест. #>
+    param([string[]]$Arguments)
+    $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $script:BridgePath @Arguments 2>&1
+    $code = $LASTEXITCODE
+    return @{ code = $code; text = ($out | Out-String); lines = $out }
+}
+
+function Check-Steps {
+    Section 'шаги: сквозной прогон через CLI'
+    try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
+    if (Test-Path $script:TmpRoot) { Remove-Item $script:TmpRoot -Recurse -Force -ErrorAction SilentlyContinue }
+
+    $r = Invoke-BridgeCli @('task', '-TaskFile', $script:SmokeOk)
+    Diag 'task exit' ([string]$r.code)
+    Diag 'вывод task' ($r.lines -join ' // ')
+    if ($r.code -eq 0) { Pass 'все шаги прошли (exit 0)' }
+    else {
+        Fail ('прогон шагов вернул ' + $r.code)
+        foreach ($line in @($r.lines | Select-Object -Last 25)) { Write-Host ('        ' + $line) -ForegroundColor DarkYellow }
+    }
+    # маркеры только латиницей: вывод дочернего процесса читается в консольной
+    # кодировке, и кириллица в сравнении давала бы ложные провалы
+    foreach ($marker in @('host=', '42', 'exec-ok', 'pong', 'echo: ', 'exec-from-json')) {
+        if ($r.text -match [regex]::Escape($marker)) { Pass ('вывод содержит "' + $marker + '"') }
+        else { Fail ('в выводе нет "' + $marker + '"') }
+    }
+
+    $utf8File = Join-Path $script:TmpRoot 'out.txt'
+    if (Test-Path $utf8File) {
+        $text = [IO.File]::ReadAllText($utf8File, [Text.Encoding]::UTF8)
+        if ($text -eq 'привет из моста') { Pass 'шаг file: кириллица записана в UTF-8' }
+        else { Fail ('шаг file: содержимое "' + $text + '"') }
+    } else { Fail 'шаг file: файл не создан' }
+
+    $cpFile = Join-Path $script:TmpRoot 'cp1251.txt'
+    if (Test-Path $cpFile) {
+        $bytes = [IO.File]::ReadAllBytes($cpFile)
+        # windows-1251 для «привет»
+        $expected = [byte[]](0xEF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2)
+        $same = ($bytes.Length -eq $expected.Length)
+        if ($same) {
+            for ($i = 0; $i -lt $expected.Length; $i++) { if ($bytes[$i] -ne $expected[$i]) { $same = $false } }
+        }
+        if ($same) { Pass 'шаг file: encoding 1251 даёт правильные байты' }
+        else { Fail ('шаг file 1251: ' + (($bytes | ForEach-Object { $_.ToString('x2') }) -join ' ')) }
+    } else { Fail 'шаг file 1251: файл не создан' }
+
+    $downloaded = Join-Path $script:TmpRoot 'readme.md'
+    if ((Test-Path $downloaded) -and (New-Object IO.FileInfo($downloaded)).Length -gt 100) {
+        Pass 'шаг download: файл скачан (' + (New-Object IO.FileInfo($downloaded)).Length + ' байт)'
+    } else { Fail 'шаг download: файла нет или он пустой' }
+}
+
+function Check-Failure {
+    Section 'ошибка шага останавливает задачу'
+    $r = Invoke-BridgeCli @('task', '-TaskFile', $script:SmokeBad)
+    if ($r.code -ne 0) { Pass ('провальная задача вернула код ' + $r.code) }
+    else { Fail 'провальная задача вернула 0' }
+    if ($r.text -match 'marker-intentional-error') { Pass 'текст ошибки попал в вывод' }
+    else { Fail 'текста ошибки нет в выводе' }
+    if ($r.text -notmatch 'marker-third-must-not-run') { Pass 'шаг после ошибки не выполнялся' }
+    else { Fail 'мост продолжил работу после ошибки шага' }
+}
+
+function Check-Cli {
+    Section 'CLI'
+    foreach ($mode in @('plugins', 'status', 'stop')) {
+        $r = Invoke-BridgeCli @($mode)
+        if ($r.code -eq 0) { Pass ($mode + ' -> 0') }
+        else { Fail ('{0} -> {1} | {2}' -f $mode, $r.code, ((@($r.lines) | Select-Object -Last 6) -join ' | ')) }
+    }
+}
+
+Write-Host ''
+Write-Host ('  relay - smoke on ' + $PSVersionTable.PSVersion + ' / ' + [Environment]::OSVersion.VersionString) -ForegroundColor White
+Write-Host ('::notice title=win_smoke::start: PowerShell {0} / {1}' -f $PSVersionTable.PSVersion, [Environment]::OSVersion.VersionString)
+
+# значения, которые ядро ожидает увидеть в $script: — без них функции не работают
+$script:HomeDir = Join-Path $env:TEMP ('relay-smoke-' + [guid]::NewGuid().ToString('N'))
+$script:RepoDir = $RepoRoot
+$script:LogDir = Join-Path $script:HomeDir 'logs'
+$script:LogFile = Join-Path $script:LogDir 'bridge.log'
+$script:ConfigFile = Join-Path $script:HomeDir 'config.json'
+$script:TokenFile = Join-Path $script:HomeDir 'channel.token'
+$script:SessionFile = Join-Path $script:HomeDir 'session.json'
+$script:MigratedFile = Join-Path $script:HomeDir 'migrated.flag'
+$script:MaxOutput = 12000
+$script:Quiet = $true
+$script:HostId = $env:COMPUTERNAME
+$script:Plugins = @()
+$script:PluginContext = $null
+$script:CurrentTaskId = ''
+$script:PollSecs = 2
+$script:Token = ''
+$script:Channel = $null
+$script:Stop = $false
+$script:RelayVersion = 'smoke'
+$script:Code = 1
+
+try {
+    if ($PSVersionTable.PSVersion.Major -lt 5) { Fail 'нужен PowerShell 5.1 или новее' }
+
+    Check-Syntax
+    Check-Bats
+
+    Section 'функции ядра'
+    if (-not (Test-Path $script:HomeDir)) { New-Item -ItemType Directory -Path $script:HomeDir -Force | Out-Null }
+    $defs = @(Get-BridgeFunctionAst)
+    if ($defs.Count -lt 30) {
+        Fail ('в bridge.ps1 найдено только {0} функций — файл не разобрался' -f $defs.Count)
+    } else {
+        Pass ('функций в ядре: ' + $defs.Count)
+        foreach ($def in $defs) {
+            # точка в начале: подключение в области видимости скрипта
+            try { . ([scriptblock]::Create($def.Extent.Text)) }
+            catch { Fail ('не загрузилась функция {0}: {1}' -f $def.Name, $_.Exception.Message) }
+        }
+        Check-CoreFunctions
+    }
+
+    Check-Steps
+    Check-Failure
+    Check-Cli
+
+    Write-Host ''
+    $total = $script:Passed + $script:Failed
+    if ($script:Failed -gt 0) {
+        Write-Host ('  ПРОВАЛОВ: {0} из {1}' -f $script:Failed, $total) -ForegroundColor Red
+        $agg = 'провалов {0} из {1} :: {2}' -f $script:Failed, $total, ($script:FailureList -join ' ;; ')
+        if ($script:DiagList.Count -gt 0) { $agg = $agg + ' ;; ' + ($script:DiagList -join ' ;; ') }
+        Write-Host ('::error title=win_smoke::' + (Sub $agg 6000))
+    } else {
+        Write-Host ('  всё чисто: {0} проверок' -f $script:Passed) -ForegroundColor Green
+        $note = 'всё чисто: {0} проверок' -f $script:Passed
+        if ($script:DiagList.Count -gt 0) { $note = $note + ' ;; ' + ($script:DiagList -join ' ;; ') }
+        Write-Host ('::notice title=win_smoke::' + (Sub $note 3000))
+        $script:Code = 0
+    }
+} catch {
+    Write-Host ''
+    Write-Host '  НЕОЖИДАННАЯ ОШИБКА ТЕСТА' -ForegroundColor Red
+    Write-Host $_.InvocationInfo.PositionMessage -ForegroundColor DarkYellow
+    Write-Host $_.ScriptStackTrace -ForegroundColor DarkYellow
+    $flat = (([string]$_.Exception.Message + ' @ ' + [string]$_.InvocationInfo.PositionMessage) -replace "`r?`n", ' | ')
+    if ($script:FailureList.Count -gt 0) { $flat = $flat + ' || до падения: ' + ($script:FailureList -join ' ;; ') }
+    Write-Host ('::error title=win_smoke-crash::' + (Sub $flat 6000))
+    $script:Code = 1
+}
+
+exit $script:Code

@@ -5,7 +5,10 @@ on:
   pull_request:
 
 jobs:
-  check:
+  # Статические проверки: кодировки, синтаксис по tree-sitter, границы слоёв.
+  # Дешёвые и быстрые, идут первыми: если файл сломан в кодировке, Windows-тест
+  # запускать незачем.
+  static:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -14,8 +17,40 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: зависимости
+      - name: dependencies
         run: pip install tree_sitter tree_sitter_powershell
 
-      - name: проверки репозитория
+      - name: repo checks
         run: python tools/check.py
+
+  # Настоящая Windows. Песочница разработки на Linux не умеет PowerShell, поэтому
+  # всё поведенческое проверяется здесь: разбор парсером 5.1, скрытые файлы,
+  # таймаут процесса, кодировка 1251, оба вида плагинов, коды возврата CLI.
+  #
+  # Логи job-а на GitHub бывают недоступны, поэтому win_smoke.ps1 печатает каждую
+  # проблему ещё и как аннотацию ::error title=win_smoke::. Аннотации приезжают в
+  # check-run и читаются через API:
+  #   gh api repos/<owner>/<repo>/check-runs/<id>/annotations
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: smoke on Windows PowerShell 5.1
+        shell: powershell
+        run: ./tools/win_smoke.ps1
+
+      - name: smoke on PowerShell 7
+        shell: pwsh
+        run: ./tools/win_smoke.ps1
+
+      - name: summary
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "### smoke failed on windows-latest"
+            echo ""
+            echo "Details are in the check-run annotations for this job (Summary tab -> Annotations)."
+            echo "Reproduce locally: powershell -File tools/win_smoke.ps1"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -52,12 +52,34 @@ bridge/bridge.ps1                          сам мост (ядро, ~1000 ст
 config/channel.json                        публичная часть канала (можно коммитить)
 db/channel.sql                             схема канала: таблицы, функции, права
 plugins/                                   примеры плагинов (hello, echo)
+tests/                                     задачи для сквозного прогона шагов
 tools/check.py                             проверки репозитория без Windows
+tools/win_smoke.ps1                        проверка на настоящей Windows
 docs/                                      архитектура, формат шагов, плагины, безопасность
 ```
 
 Состояние на ПК живёт **вне** репозитория: `%USERPROFILE%\relay\` (конфиг, токен,
 логи, сессия). Удалить мост = удалить эту папку.
+
+## Проверки
+
+```bash
+python tools/check.py     # без Windows: разбор .ps1, байты .bat, границы ядра
+```
+
+Настоящая Windows проверяется в GitHub Actions на `windows-latest`, одним и тем
+же скриптом дважды: Windows PowerShell 5.1 и PowerShell 7. `tools/win_smoke.ps1`
+разбирает файлы настоящим `[Parser]::ParseFile`, зовёт функции ядра напрямую и
+прогоняет `tests/smoke.json` (все шаги: ps, python, exec, file в utf8 и 1251,
+download, оба вида плагинов) и `tests/smoke-fail.json` (ошибка шага обязана
+остановить задачу) отдельными процессами.
+
+Логи job-а на GitHub иногда недоступны, поэтому результат живёт в аннотациях
+check-run — одной строкой, без раскопок:
+
+```bash
+gh api repos/<owner>/<repo>/check-runs/<id>/annotations --jq '.[] | .message'
+```
 
 ## Документация
 

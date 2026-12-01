@@ -58,7 +58,7 @@ schtasks /delete /tn "BFME map bridge agent watchdog" /f
 
 Старые таблицы и функции (`tasks`, `task_results`, `agent_hosts`,
 `agent_secret`, `map_artifacts`, `agent_*`) уже удалены миграцией
-`relay_channel_v1` в проекте `bfme-bridge`. Отдельно ничего чистить не нужно.
+`relay_channel_v1` в проекте `relay-bridge`. Отдельно ничего чистить не нужно.
 
 Старый publishable-ключ (`sb_publishable_qEHK…`) больше нигде не используется —
 он остался в публичном репозитории `bfme-mod` и после удаления того репозитория

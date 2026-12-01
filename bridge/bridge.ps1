@@ -746,22 +746,23 @@ function Import-Plugins {
                 $moduleName = 'relay-plugin-' + $id
                 $existing = Get-Module -Name $moduleName -ErrorAction SilentlyContinue
                 if ($existing) { Remove-Module $existing -Force -ErrorAction SilentlyContinue }
-                $module = New-Module -Name $moduleName -ArgumentList $psPath -ScriptBlock {
-                    param($Path)
+                # API плагин получает как свои собственные функции, внутри модуля и
+                # до загрузки своего файла. Тела функций моста передаются объектами,
+                # а не именами: если звать по имени, одноимённая функция в области
+                # плагина зовёт сама себя и мост падает с call depth overflow.
+                # Import-Module здесь не нужен и вреден — он вынес бы прокси в
+                # область моста и затёр бы ими его же функции. Модуль нужен только
+                # как адресуемая область для & $module.
+                $module = New-Module -Name $moduleName -ArgumentList @($psPath, $script:RelayApi) -ScriptBlock {
+                    param($Path, $BridgeApi)
+                    Set-Item -Path 'function:Reply' -Value { param($Status = 'ok', $Output = '', $Extra = $null) & ($BridgeApi['Reply']) $Status $Output $Extra }
+                    Set-Item -Path 'function:Get-PluginDir' -Value { param($Plugin) & ($BridgeApi['Get-PluginDir']) $Plugin }
+                    Set-Item -Path 'function:Get-Settings' -Value { & ($BridgeApi['Get-Settings']) }
+                    Set-Item -Path 'function:Write-Log' -Value { param($Message) & ($BridgeApi['Write-Log']) $Message }
+                    Set-Item -Path 'function:Get-Blob' -Value { param($Name) & ($BridgeApi['Get-Blob']) $Name }
+                    Set-Item -Path 'function:Put-Blob' -Value { param($Name, $Body) & ($BridgeApi['Put-Blob']) $Name $Body }
                     . $Path
-                } | Import-Module -PassThru -Force -DisableNameChecking
-
-                # функции моста кладём прямо в область видимости плагина: тогда
-                # плагин зовёт Reply/Get-Settings как свои, а не через хеш-таблицу
-                $api = @{
-                    'Reply'         = { param($Status = 'ok', $Output = '', $Extra = $null) Reply $Status $Output $Extra }
-                    'Get-PluginDir' = { param($Plugin) Get-PluginDir $Plugin }
-                    'Get-Settings'  = { Get-PluginSettings }
-                    'Write-Log'     = { param($Message) Write-PluginLog $Message }
-                    'Get-Blob'      = { param($Name) Get-BlobText $Name }
-                    'Put-Blob'      = { param($Name, $Body) Put-BlobText $Name $Body }
                 }
-                & $module { param($t) foreach ($k in $t.Keys) { Set-Item -Path ('function:' + $k) -Value $t[$k] } } $api
 
                 $script:PluginContext = @{ id = $id; dir = $dir; settings = $settings }
                 $hasInit = & $module { param($n) [bool](Get-Command $n -ErrorAction SilentlyContinue) } 'Initialize-RelayPlugin'
@@ -1483,8 +1484,12 @@ function Mode-Task {
     if (-not $TaskFile) { Err 'укажи -TaskFile путь.json'; return 1 }
     if (-not [IO.Path]::IsPathRooted($TaskFile)) { $TaskFile = Join-Path (Get-Location).Path $TaskFile }
     if (-not [IO.File]::Exists($TaskFile)) { Err ('нет файла ' + $TaskFile); return 1 }
-    $doc = Read-Json $TaskFile
-    if (-not $doc) { Err 'файл не читается как JSON'; return 1 }
+    $doc = $null
+    try { $doc = Read-Json $TaskFile } catch { Err ('не удалось прочитать файл: ' + $_.Exception.Message); return 1 }
+    if (-not $doc) {
+        try { $doc = (Read-Text $TaskFile) | ConvertFrom-Json } catch { Err ('файл не читается как JSON: ' + $_.Exception.Message); return 1 }
+    }
+    if (-not $doc) { Err ('в файле нет задачи: ' + $TaskFile); return 1 }
     $null = Import-Plugins
     Say ''
     Say ('  локальный прогон: ' + $TaskFile) 'White'
@@ -1494,6 +1499,17 @@ function Mode-Task {
     if ($result.status -eq 'ok') { Ok 'все шаги прошли' ; return 0 }
     Err ('итог: ' + $result.status)
     return 1
+}
+
+# Тела функций моста, которые видят плагины. Снимок делается до первой загрузки
+# плагина: внутри плагина эти имена заняты прокси, и звать их по имени нельзя.
+$script:RelayApi = @{
+    'Reply'         = ${function:Reply}
+    'Get-PluginDir' = ${function:Get-PluginDir}
+    'Get-Settings'  = ${function:Get-PluginSettings}
+    'Write-Log'     = ${function:Write-PluginLog}
+    'Get-Blob'      = ${function:Get-BlobText}
+    'Put-Blob'      = ${function:Put-BlobText}
 }
 
 # ------------------------------------------------------------------- main ----
