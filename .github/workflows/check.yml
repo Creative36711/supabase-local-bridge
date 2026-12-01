@@ -5,7 +5,10 @@ on:
   pull_request:
 
 jobs:
-  check:
+  # статические проверки: кодировки, синтаксис по tree-sitter, границы слоёв.
+  # Дешёвые, идут первыми — если файл сломан в кодировке, Windows-тест нет смысла
+  # запускать.
+  static:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,3 +22,30 @@ jobs:
 
       - name: проверки репозитория
         run: python tools/check.py
+
+  # настоящая Windows. Песочница разработки на Linux не умеет PowerShell, поэтому
+  # всё поведенческое проверяется здесь: разбор парсером 5.1, скрытые файлы,
+  # таймаут процесса, кодировка 1251, оба вида плагинов, коды возврата CLI.
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]   # 5.1 (целевая) и 7 (на будущее)
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: smoke на ${{ matrix.shell }}
+        shell: ${{ matrix.shell }}
+        run: .\tools\win_smoke.ps1
+
+      # Логи job-а на GitHub бывают недоступны. Аннотации из ::error::/::notice::
+      # приезжают в check-run и читаются через API:
+      #   gh api repos/<owner>/<repo>/check-runs/<id>/annotations
+      - name: аннотации в отчёт, если тест упал
+        if: failure()
+        shell: bash
+        run: |
+          echo "### smoke упал на ${{ matrix.shell }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Подробности — в аннотациях check-run (Annotations вкладки Summary)." >> "$GITHUB_STEP_SUMMARY"
+          echo "Локально: powershell -File tools/win_smoke.ps1" >> "$GITHUB_STEP_SUMMARY"

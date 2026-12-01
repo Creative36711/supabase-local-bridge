@@ -1,0 +1,64 @@
+{
+  "_note": "Локальный прогон шагов без канала: tools/win_smoke.ps1 запускает его через `bridge.ps1 task -TaskFile tests/smoke.json`. Канал здесь не нужен, поэтому шагов pull и file-из-канала нет. Файлы пишутся в tests/tmp (в git не попадает).",
+  "kind": "smoke",
+  "title": "smoke на настоящей Windows",
+  "steps": [
+    {
+      "action": "ps",
+      "code": "'host=' + $env:COMPUTERNAME + '|ps=' + $PSVersionTable.PSVersion.ToString() + '|root=' + $RelayRoot"
+    },
+    {
+      "action": "ps",
+      "vars": {
+        "a": 6,
+        "b": 7
+      },
+      "code": "$a * $b"
+    },
+    {
+      "action": "python",
+      "code": "import sys, platform\nprint('py', platform.python_version())"
+    },
+    {
+      "action": "exec",
+      "file": "cmd.exe",
+      "args": [
+        "/c",
+        "echo exec-ok"
+      ],
+      "timeout": 30
+    },
+    {
+      "action": "file",
+      "path": "tests/tmp/out.txt",
+      "content": "привет из моста",
+      "encoding": "utf8"
+    },
+    {
+      "action": "file",
+      "path": "tests/tmp/cp1251.txt",
+      "content": "привет",
+      "encoding": "1251"
+    },
+    {
+      "action": "ps",
+      "code": "$p = Join-Path $RelayRoot 'tests/tmp/out.txt'; [IO.File]::ReadAllText($p, [Text.Encoding]::UTF8)"
+    },
+    {
+      "action": "download",
+      "url": "https://raw.githubusercontent.com/Creative36711/supabase-local-bridge/main/README.md",
+      "path": "tests/tmp/readme.md"
+    },
+    {
+      "action": "hello_ping"
+    },
+    {
+      "action": "echo_text",
+      "text": "декларативный-плагин"
+    },
+    {
+      "action": "echo_run",
+      "text": "exec-from-json"
+    }
+  ]
+}

@@ -17,9 +17,9 @@
 
 ```json
 {
-  "plugins": ["hello", "bfme"],
+  "plugins": ["hello", "my-task"],
   "plugin_settings": {
-    "bfme": { "game_exe": "C:\\RotWK\\lotrbfme2ep1.exe" }
+    "my-task": { "game_exe": "C:\\Games\\app.exe" }
   }
 }
 ```
