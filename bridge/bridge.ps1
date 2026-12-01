@@ -322,7 +322,7 @@ function Get-QueuedTasks {
 function Send-StepLog {
     param([string]$TaskId, [string]$Action, [string]$Status, [string]$Output, [int]$Ms)
     try {
-        Invoke-Rpc -Fn 'relay_step' -Body @{
+        return (Invoke-Rpc -Fn 'relay_step' -Body @{
             p_token  = (Get-Token)
             p_host   = $script:HostId
             p_task   = $TaskId
@@ -330,8 +330,8 @@ function Send-StepLog {
             p_status = $Status
             p_output = $Output
             p_ms     = $Ms
-        } | Out-Null
-    } catch { Log ('step log: ' + $_.Exception.Message) 'warn' }
+        })
+    } catch { Log ('step log: ' + $_.Exception.Message) 'warn'; return $null }
 }
 
 function Send-Report {
@@ -947,7 +947,19 @@ function Invoke-Task {
         $entry = [ordered]@{ action = $name; status = [string]$r.status; output = $text; ms = $elapsed }
         $result.steps += $entry
 
-        if (-not $Local -and $Task.id) { Send-StepLog -TaskId ([string]$Task.id) -Action $name -Status ([string]$r.status) -Output $text -Ms $elapsed }
+        if (-not $Local -and $Task.id) {
+            $mine = Send-StepLog -TaskId ([string]$Task.id) -Action $name -Status ([string]$r.status) -Output $text -Ms $elapsed
+            # сервер сказал "это уже не твоя задача": аренда истекла и её забрал
+            # другой мост или другой агент. Работать дальше нельзя: свой отчёт
+            # всё равно не примут, а следующий шаг испортит чужой результат.
+            if ($mine -eq $false) {
+                $entry.status = 'rejected'
+                $entry.output = $text + "`n[мост: задачу перехватил другой мост — остановился]"
+                $result.status = 'rejected'
+                Err '     задачу перехватил другой мост — остановка'
+                break
+            }
+        }
 
         $mark = 'ok'
         if ($r.status -eq 'error') { $mark = 'ERROR' } elseif ($r.status -eq 'rejected') { $mark = 'rejected' }
