@@ -1,5 +1,5 @@
 @echo off
-rem relay — one click start. ASCII only: cmd + chcp + UTF-8 = broken output,
+rem relay - one click start. ASCII only: cmd + chcp + UTF-8 = broken output,
 rem so every human-readable message lives in bridge.ps1.
 setlocal
 cd /d "%~dp0"
@@ -17,6 +17,7 @@ if not exist "bridge\bridge.ps1" goto failed
 powershell -NoProfile -ExecutionPolicy Bypass -File "bridge\bridge.ps1" setup
 if errorlevel 1 goto failed
 powershell -NoProfile -ExecutionPolicy Bypass -File "bridge\bridge.ps1" run
+pause
 goto end
 
 :failed

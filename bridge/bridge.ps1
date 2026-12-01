@@ -137,6 +137,17 @@ function Write-Json {
     Write-Text -Path $Path -Text ($Object | ConvertTo-Json -Depth 20) -Hidden:$Hidden
 }
 
+function Out-Text {
+    <# Вывод в текст. Отдельная функция, потому что ($null | Out-String).TrimEnd()
+       падает с "cannot call a method on a null-valued expression": если команда
+       ничего не написала, выражения просто нет. #>
+    param($Value)
+    if ($null -eq $Value) { return '' }
+    $text = ($Value | Out-String -Width 220)
+    if ($null -eq $text) { return '' }
+    return ([string]$text).TrimEnd()
+}
+
 function Read-Json {
     param([string]$Path)
     $text = Read-Text $Path
@@ -473,7 +484,7 @@ function Invoke-PsStep {
     } finally {
         $ErrorActionPreference = $prev
     }
-    $text = ($out | Out-String -Width 220).TrimEnd()
+    $text = Out-Text $out
     if ($text.Length -gt $script:MaxOutput) { $text = $text.Substring(0, $script:MaxOutput) + "`n...[обрезано]" }
     if ($failed) { return (Reply 'error' $text) }
     return (Reply 'ok' $text)
@@ -674,11 +685,11 @@ function Invoke-UpdateStep {
             $code = $LASTEXITCODE
         } finally { $ErrorActionPreference = $prev }
         if ($code -eq 0) {
-            $text = ($out | Out-String).Trim()
+            $text = Out-Text $out
             $changed = ($text -notmatch 'Already up to date|Already up-to-date')
             return (Reply 'ok' $text @{ updated = $changed })
         }
-        Log ('git pull не удался, обновляю архивом: ' + ($out | Out-String).Trim()) 'warn'
+        Log ('git pull не удался, обновляю архивом: ' + (Out-Text $out)) 'warn'
     }
     try { Sync-RepoFiles -Target $dir } catch { return (Reply 'error' ('update: ' + $_.Exception.Message)) }
     return (Reply 'ok' 'рабочая копия перезаписана архивом ветки main' @{ updated = $true })
@@ -1055,7 +1066,7 @@ function Mode-Setup {
     }
     if (Get-Command python -ErrorAction SilentlyContinue) {
         $pyv = ''
-        try { $pyv = (& python --version 2>&1 | Out-String).Trim() } catch { }
+        try { $pyv = Out-Text (& python --version 2>&1) } catch { }
         Ok ('python: ' + $pyv)
     } else { Warn 'python не найден — шаги python не будут работать' }
     if (Get-Command git -ErrorAction SilentlyContinue) { Ok 'git есть (обновление через git)' }
@@ -1147,7 +1158,16 @@ function Mode-Run {
     # один экземпляр: два моста на одном ПК начали бы драться за задачи
     $created = $false
     $mutex = New-Object Threading.Mutex($false, $script:MutexName, [ref]$created)
-    if (-not $mutex.WaitOne(0)) {
+    $got = $false
+    try {
+        $got = $mutex.WaitOne(0)
+    } catch [Threading.AbandonedMutexException] {
+        # прошлый мост умер, не освободив мьютекс. Владение при этом получено, и
+        # именно этот случай нельзя считать «уже запущен», иначе после падения
+        # мост больше не поднимется.
+        $got = $true
+    }
+    if (-not $got) {
         Warn 'мост уже запущен (мьютекс занят)'
         try { $mutex.Dispose() } catch { }
         return 1

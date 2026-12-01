@@ -186,6 +186,12 @@ def main(argv: list[str]) -> int:
             problems.append(f'{rel}: {issue}')
         if read_bytes(path).startswith(b'\xef\xbb\xbf'):
             problems.append(f'{rel}: BOM в .bat ломает первую команду cmd')
+        # cmd читает .bat в текущей кодовой странице, а chcp стоит уже после
+        # разбора — кириллица и типографские тире в .bat превращаются в мусор.
+        # Все человеческие сообщения живут в bridge.ps1.
+        for i, line in enumerate(read_bytes(path).decode('utf-8', 'replace').splitlines(), 1):
+            if any(ord(c) > 127 for c in line):
+                problems.append(f'{rel}:{i}: не-ASCII в .bat ({line.strip()[:40]})')
 
     problems += check_channel_config()
     problems += check_boundary()
