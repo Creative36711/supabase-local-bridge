@@ -1,0 +1,7 @@
+# секреты и локальное состояние
+config/channel.token
+*.bak
+__pycache__/
+*.pyc
+.venv/
+_relay-backup/

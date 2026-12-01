@@ -1,0 +1,181 @@
+# Формат задач и шагов
+
+Задача — строка в `relay_tasks`. Мост забирает её (`relay_claim`), выполняет
+шаги по порядку, пишет журнал (`relay_steps`) и закрывает задачу
+(`relay_report`).
+
+```json
+{
+  "kind": "probe",
+  "title": "что за машина",
+  "target_host": null,
+  "continue_on_error": false,
+  "steps": [
+    { "action": "ps", "code": "$env:COMPUTERNAME" },
+    { "action": "exec", "file": "git", "args": ["--version"] }
+  ]
+}
+```
+
+| поле | смысл |
+|---|---|
+| `kind` | свободная метка, ни на что не влияет |
+| `title` | что показать в окне моста |
+| `steps` | массив шагов, выполняются по порядку |
+| `target_host` | имя ПК; `null` — любой, кто открыл окно |
+| `continue_on_error` | `true` — не останавливаться на первой ошибке |
+
+По умолчанию мост **останавливается на первой ошибке**: следующий шаг почти
+всегда зависит от предыдущего.
+
+## Общее для всех шагов
+
+* `action` — имя шага (обязательно).
+* Любой шаг возвращает `status` (`ok` / `error` / `rejected`) и `output` (текст,
+  до 12 000 символов в результате и до 20 000 в журнале).
+* Внутри `ps` доступны переменные: `$RelayHome` (профиль моста), `$RelayRoot`
+  (рабочая копия), `$RelayVersion`, `$RelayHost`, `$RelayTask` (id задачи), и
+  любые имена из `vars` шага.
+
+## Шаги
+
+### `ps` — код PowerShell
+
+Выполняется в том же процессе, что и мост: быстро, видит состояние моста,
+не требует запуска нового PowerShell.
+
+```json
+{ "action": "ps", "code": "$env:COMPUTERNAME; Get-Location" }
+{ "action": "ps", "vars": { "path": "C:\\Temp" }, "code": "Get-ChildItem $path | Measure-Object | Select -Expand Count" }
+```
+
+> `exit` внутри кода завершит весь мост. Для «выйти с ошибкой» используйте
+> `throw` или `Write-Error`.
+
+Любой `ErrorRecord` в выводе делает шаг `error`.
+
+### `python` — код или файл
+
+```json
+{ "action": "python", "code": "import sys; print(sys.version)" }
+{ "action": "python", "file": "tools/hello.py", "args": ["--fast"], "timeout": 300 }
+```
+
+`file` относительный — считается от корня рабочей копии. `python` — имя
+интерпретатора, если нужен другой (`"python": "C:\\Python311\\python.exe"`).
+По умолчанию таймаут 300 с.
+
+### `exec` — любая программа
+
+```json
+{ "action": "exec", "file": "notepad.exe", "args": ["C:\\Temp\\a.txt"] }
+{ "action": "exec", "file": "cmd.exe", "args": ["/c", "dir"], "timeout": 30 }
+{ "action": "exec", "file": "build.exe", "dir": "C:\\src\\app", "timeout": 600 }
+```
+
+* `args` — массив, каждый элемент квотируется отдельно.
+* `dir` — каталог, в котором искать `file`, если он задан именем.
+* `workdir` — рабочий каталог процесса.
+* `env` — дополнительные переменные окружения.
+* `timeout` — секунды, по умолчанию 120; по истечении процесс убивается.
+
+Ненулевой код возврата делает шаг `error`.
+
+### `download` — скачать файл по URL
+
+```json
+{ "action": "download", "url": "https://example.com/big.zip", "path": "C:\\Temp\\big.zip" }
+```
+
+Для больших файлов это дешевле, чем гонять их через канал.
+
+### `file` — записать файл на ПК
+
+Из текста шага:
+
+```json
+{ "action": "file", "path": "C:\\Temp\\a.ps1", "content": "Write-Host 'hi'", "encoding": "utf8" }
+```
+
+Из канала (файл заранее положен в `relay_blobs`):
+
+```json
+{ "action": "file", "name": "hello.txt", "path": "C:\\Temp\\hello.txt" }
+```
+
+`encoding: "1251"` — записать в windows-1251 (нужно для старых игр и INI).
+
+### `pull` — отдать файл с ПК в канал
+
+```json
+{ "action": "pull", "path": "C:\\Temp\\report.txt", "as": "report.txt" }
+```
+
+Файл попадает в `relay_uploads` (base64). Предел — 6 МБ.
+
+### `update` — обновить код моста
+
+```json
+{ "action": "update" }
+```
+
+`git pull`, если есть `.git`, иначе архив ветки `main`. Текущая сессия
+доигрывает на старом коде; новая версия — после перезапуска `start.bat`.
+
+### Действия плагинов
+
+Любое действие, которого нет в списке выше, ищется у плагинов:
+
+```json
+{ "action": "hello_ping" }
+```
+
+Если его не объявил ни один плагин — шаг вернёт `error` с перечнем.
+
+## Как это делать из песочницы
+
+```sql
+-- 1. положить файл для шага file
+insert into relay_blobs (name, body) values ('hello.txt', 'aGVsbG8=')
+on conflict (name) do update set body = excluded.body, updated_at = now();
+
+-- 2. поставить задачу
+insert into relay_tasks (kind, title, steps) values
+  ('hello', 'проверка канала',
+   '[{"action":"hello_ping"},{"action":"hello_blob"}]'::jsonb)
+returning id;
+
+-- 3. следить за ходом, не дожидаясь конца
+select action, status, ms, left(output, 300) from relay_steps
+ where task_id = '<id>' order by id;
+
+-- 4. итог
+select status, error, result -> 'steps' from relay_tasks where id = '<id>';
+
+-- 5. забрать файл, отданный шагом pull
+select name, body from relay_uploads order by id desc limit 5;
+```
+
+Проверить, открыто ли окно прямо сейчас:
+
+```sql
+select hostname, online, last_seen from relay_hosts;
+```
+
+`online = false` или `last_seen` старше 90 секунд — задачи этому ПК не выдаются,
+даже если они в очереди.
+
+## Что вернётся в `result`
+
+```json
+{
+  "host": "DESKTOP-XXXX",
+  "agent": "0.1.0",
+  "started": "2026-12-01T12:00:00.0000000Z",
+  "status": "ok",
+  "steps": [
+    { "action": "ps", "status": "ok", "output": "DESKTOP-XXXX", "ms": 12 }
+  ],
+  "finished": "2026-12-01T12:00:00.4000000Z"
+}
+```

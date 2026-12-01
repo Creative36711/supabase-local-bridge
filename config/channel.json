@@ -1,0 +1,7 @@
+{
+  "_note": "Публичная часть канала. Коммитить безопасно: ключ publishable, он не читает ни одной таблицы и даёт только execute на relay_* функции. Права даёт токен ПК, который генерируется на этом компьютере и в базу попадает только как sha256. enroll_code — одноразовый код регистрации: гасится первым успешным запуском и привязывается к имени ПК.",
+  "url": "https://exkecvzxmlqkerrgngfp.supabase.co",
+  "key": "sb_publishable_Ln01zpnYOKH_TMz9sbMbHQ_hIde9BbJ",
+  "enroll_code": "6fe577c6465355b3f40b1654b32a2163",
+  "project": "bfme-bridge (exkecvzxmlqkerrgngfp, eu-central-1)"
+}

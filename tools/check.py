@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Проверки репозитория без Windows, без сети и без запуска моста.
+
+Что проверяется:
+
+1. `.ps1` — UTF-8 BOM, CRLF, синтаксис (tree-sitter), ловушка `$name:`,
+   затенение параметров.
+2. `.bat` — CRLF (cmd с LF ломается на метках и `if errorlevel`).
+3. `config/channel.json` — есть url и key.
+4. `db/*.sql` — нет доменных слов: канал не должен знать про задачи.
+5. `bridge/bridge.ps1` — бюджет размера: ядро не растёт, новое идёт в плагины.
+
+Запуск:
+
+    python3 tools/check.py            # всё
+    python3 tools/check.py --no-syntax  # без tree-sitter (быстрые проверки)
+
+Синтаксис требует: pip install tree_sitter tree_sitter_powershell
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# Слова, которых не должно быть в ядре: если появились, значит в ядро протёк
+# домен конкретной задачи. Ровно эту ошибку мы разбирали в bfme-mod.
+FORBIDDEN = ['bfme', 'map_dir', 'map_artifacts', 'lotr', 'isengard', 'helms', 'sageini']
+FORBIDDEN_SCOPE = ['db/', 'bridge/']
+
+# Файлы, где доменные имена — это данные уборки/миграции, а не протёкший домен.
+ALLOW_DOMAIN = {'db/legacy-drop.sql', 'bridge/legacy.json'}
+
+# Бюджет считается по строкам кода: пустые строки и комментарии не наказываются.
+# Смысл — не дать ядру тихо обрасти логикой: новое место для логики это плагин.
+LINE_BUDGET = {  # файл -> максимум строк кода
+    'bridge/bridge.ps1': 1400,
+}
+
+
+def count_code_lines(path: Path) -> int:
+    lines = strip_bom(read_bytes(path)).splitlines()
+    return len([l for l in lines if l.strip() and not l.strip().startswith('#')])
+
+DRIVE_TRAP = re.compile(r'\$([A-Za-z_][A-Za-z0-9_]*):(?![:\\])')
+DRIVE_SAFE = {'env', 'script', 'global', 'local', 'private', 'function', 'variable',
+              'using', 'scope', 'alias', 'args', 'input', 'this', 'psitem', 'error',
+              'host'}
+
+
+def read_bytes(path: Path) -> bytes:
+    return path.read_bytes()
+
+
+def check_encoding(path: Path, want_bom: bool) -> list[str]:
+    src = read_bytes(path)
+    out = []
+    if want_bom and not src.startswith(b'\xef\xbb\xbf'):
+        out.append('нет UTF-8 BOM (PowerShell 5.1 прочтёт файл как ANSI)')
+    if b'\r\n' not in src:
+        out.append('нет CRLF переводов строк')
+    if re.search(rb'(?<!\r)\n', src):
+        out.append('есть одиночные LF (нужен CRLF во всём файле)')
+    return out
+
+
+def strip_bom(src: bytes) -> str:
+    return src.decode('utf-8-sig', errors='replace')
+
+
+def check_drive_trap(text: str) -> list[str]:
+    """PowerShell читает `$name:` как переменную с именем диска (`$env:`, `$script:`)."""
+    out = []
+    for i, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith('#'):
+            continue
+        for m in DRIVE_TRAP.finditer(line):
+            if m.group(1).lower() in DRIVE_SAFE:
+                continue
+            out.append(f'{i}: ${m.group(1)}: — двоеточие читается как имя диска, нужно ${{{m.group(1)}}}:')
+    return out
+
+
+PARAM_RE = re.compile(r'^\s*\[[A-Za-z0-9_.\[\], ]+\]\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|$)', re.M)
+
+
+def check_shadowing(text: str) -> list[str]:
+    """PowerShell нечувствителен к регистру: `$repo = <путь>` затирает параметр $Repo."""
+    params = set(PARAM_RE.findall(text))
+    out = []
+    for name in sorted(params):
+        for m in re.finditer(rf'^\s*\${name}\s*=\s*(.+?)\s*$', text, re.I | re.M):
+            value = m.group(1)
+            out.append(f'локальная ${name} затеняет параметр (значение: {value[:40]})')
+    return out
+
+
+def check_syntax(text: str, name: str) -> list[str]:
+    try:
+        from tree_sitter import Language, Parser
+        import tree_sitter_powershell as tsp
+    except ImportError:
+        return ['нет tree_sitter: pip install tree_sitter tree_sitter_powershell']
+    tree = Parser(Language(tsp.language())).parse(read_bytes(ROOT / name))
+    out = []
+    stack = [tree.root_node]
+    while stack:
+        node = stack.pop()
+        if node.type == 'ERROR' or node.is_missing:
+            row, col = node.start_point
+            out.append(f'синтаксис: ERROR {node.type} в {row + 1}:{col + 1}')
+        stack.extend(node.children)
+    return out
+
+
+def check_channel_config() -> list[str]:
+    path = ROOT / 'config' / 'channel.json'
+    if not path.exists():
+        return ['нет config/channel.json']
+    try:
+        doc = json.loads(path.read_text(encoding='utf-8'))
+    except json.JSONDecodeError as exc:
+        return [f'config/channel.json не разбирается: {exc}']
+    out = []
+    for key in ('url', 'key'):
+        if not doc.get(key):
+            out.append(f'config/channel.json: нет {key}')
+    if doc.get('key') and not str(doc['key']).startswith('sb_publishable_'):
+        out.append('config/channel.json: ключ должен быть publishable, не secret')
+    return out
+
+
+def check_boundary() -> list[str]:
+    out = []
+    for scope in FORBIDDEN_SCOPE:
+        for path in sorted((ROOT / scope).rglob('*')):
+            if not path.is_file():
+                continue
+            rel = str(path.relative_to(ROOT)).replace('\\', '/')
+            if rel in ALLOW_DOMAIN:
+                continue
+            text = strip_bom(read_bytes(path)).lower()
+            for word in FORBIDDEN:
+                if word in text:
+                    out.append(f'{path.relative_to(ROOT)}: доменное слово "{word}" в ядре')
+    return out
+
+
+def check_budget() -> list[str]:
+    out = []
+    for name, limit in LINE_BUDGET.items():
+        path = ROOT / name
+        if not path.exists():
+            continue
+        lines = count_code_lines(path)
+        total = len(strip_bom(read_bytes(path)).splitlines())
+        print(f'   {name}: {lines} строк кода (всего {total})')
+        if lines > limit:
+            out.append(f'{name}: {lines} строк кода при бюджете {limit} — новое должно идти в плагины')
+    return out
+
+
+def main(argv: list[str]) -> int:
+    with_syntax = '--no-syntax' not in argv
+    problems: list[str] = []
+
+    ps1 = sorted(ROOT.rglob('*.ps1'))
+    for path in ps1:
+        rel = str(path.relative_to(ROOT))
+        issues = check_encoding(path, want_bom=True)
+        if with_syntax:
+            text = strip_bom(read_bytes(path))
+            issues += check_syntax(text, rel)
+            issues += check_drive_trap(text)
+            issues += check_shadowing(text)
+        for issue in issues:
+            problems.append(f'{rel}: {issue}')
+
+    for path in sorted(ROOT.rglob('*.bat')):
+        rel = str(path.relative_to(ROOT))
+        for issue in check_encoding(path, want_bom=False):
+            problems.append(f'{rel}: {issue}')
+        if read_bytes(path).startswith(b'\xef\xbb\xbf'):
+            problems.append(f'{rel}: BOM в .bat ломает первую команду cmd')
+
+    problems += check_channel_config()
+    problems += check_boundary()
+    problems += check_budget()
+
+    if problems:
+        print(f'== проблем: {len(problems)}')
+        for p in problems:
+            print('  ', p)
+        return 1
+    print(f'ok: {len(ps1)} ps1, {len(list(ROOT.rglob("*.bat")))} bat, канал и границы в порядке')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv[1:]))

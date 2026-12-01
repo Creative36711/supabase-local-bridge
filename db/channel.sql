@@ -1,0 +1,414 @@
+-- ============================================================================
+-- relay — канал агента (Supabase / Postgres).  Слой 0.
+-- ============================================================================
+-- Задача файла: держать очередь задач и передачу файлов между песочницей и ПК.
+-- Здесь НЕТ ни одного слова про конкретную задачу: ни игр, ни браузеров, ни
+-- путей к чему-либо. Всё доменное живёт в репозитории плагина.
+--
+-- Модель доверия
+-- --------------
+--   * В публичном репозитории лежит publishable-ключ (config/channel.json).
+--     Он НЕ читает таблицы: ни одной таблицы, ни одной политики для anon.
+--   * Ключ даёт доступ только к execute на relay_*-функциях, и каждая из них
+--     проверяет пару (токен ПК, имя ПК). Токен генерируется на ПК, в базу
+--     попадает только sha256.
+--   * Задачи создаёт песочница через коннектор Supabase (service role). Эта
+--     роль никогда не покидает песочницу и на ПК не попадает.
+--   * Регистрация ПК — по одноразовому коду (relay_enroll_codes): код живёт
+--     ограниченное время, гасится при первом использовании, и в used_by
+--     записывается, кто его погасил. Код лежит в репозитории, потому что
+--     первый запуск должен проходить без ввода с клавиатуры; после первого
+--     запуска он мертв, и для переустановки выпускается новый.
+--   * ПК не может взять задачу, если он не «в окне»: relay_claim требует
+--     свежий last_seen (МОСТ ОТКРЫТ). Закрыл окно → задачи не берутся.
+--
+-- Применить на чистом проекте: целиком этот файл (create_migration или psql).
+-- ============================================================================
+
+create extension if not exists pgcrypto;
+
+-- прошлый канал (доменный) удаляется отдельным файлом db/legacy-drop.sql:
+-- это разовая операция, а не часть схемы, поэтому доменные имена в чистой схеме
+-- не встречаются.
+
+
+-- ---------------------------------------------------------------- таблицы ----
+-- ПК, на которых открыт мост
+create table if not exists relay_hosts (
+    hostname      text primary key,
+    os            text,
+    agent_version text,
+    meta          jsonb not null default '{}'::jsonb,   -- что угодно, схема не растёт
+    online        boolean not null default false,       -- окно моста открыто
+    last_seen     timestamptz,
+    enrolled_at   timestamptz not null default now(),
+    seen_count    int not null default 0
+);
+
+create table if not exists relay_host_tokens (
+    hostname   text primary key references relay_hosts(hostname) on delete cascade,
+    token_sha  text not null,
+    created_at timestamptz not null default now()
+);
+
+-- одноразовые коды регистрации
+create table if not exists relay_enroll_codes (
+    code_sha   text primary key,
+    note       text,
+    created_at timestamptz not null default now(),
+    expires_at timestamptz not null,
+    used_at    timestamptz,
+    used_by    text
+);
+
+-- очередь работ
+create table if not exists relay_tasks (
+    id          uuid primary key default gen_random_uuid(),
+    created_at  timestamptz not null default now(),
+    kind        text,                                  -- свободная метка: probe, build, ...
+    title       text,
+    steps       jsonb not null default '[]'::jsonb,
+    target_host text,                                  -- null = любой ПК
+    status      text not null default 'queued'
+                check (status in ('queued','claimed','ok','error','rejected','cancelled')),
+    claimed_by  text,
+    claimed_at  timestamptz,
+    finished_at timestamptz,
+    attempts    int not null default 0,
+    result      jsonb,
+    error       text
+);
+create index if not exists relay_tasks_queue_idx on relay_tasks (status, created_at);
+create index if not exists relay_tasks_target_idx on relay_tasks (target_host, status);
+
+-- журнал шагов: чтобы видеть прогресс длинной задачи, не дожидаясь конца
+create table if not exists relay_steps (
+    id         bigserial primary key,
+    task_id    uuid references relay_tasks(id) on delete cascade,
+    hostname   text,
+    action     text,
+    status     text,
+    output     text,
+    ms         int,
+    created_at timestamptz not null default now()
+);
+create index if not exists relay_steps_task_idx on relay_steps (task_id, id);
+
+-- файлы песочница -> ПК (шаг file)
+create table if not exists relay_blobs (
+    name       text primary key,
+    body       text not null,                          -- base64
+    updated_at timestamptz not null default now()
+);
+
+-- файлы ПК -> песочница (шаг pull)
+create table if not exists relay_uploads (
+    id         bigserial primary key,
+    task_id    uuid,
+    hostname   text,
+    name       text not null,
+    body       text not null,                          -- base64
+    created_at timestamptz not null default now()
+);
+create index if not exists relay_uploads_task_idx on relay_uploads (task_id);
+
+-- ------------------------------------------------------------ внутреннее ----
+create or replace function relay_authorize(p_token text, p_host text)
+returns boolean
+language sql stable security definer set search_path = public, extensions as $$
+    select exists (
+        select 1 from relay_host_tokens t
+         where t.hostname = p_host
+           and t.token_sha = encode(digest(p_token, 'sha256'), 'hex')
+    );
+$$;
+
+-- ------------------------------------------------------------- регистрация ---
+-- Возвращает jsonb: {ok: true} либо {ok: false, reason: '...'}.
+-- Повторный вызов с тем же кодом и тем же host разрешён (переустановка/повторный
+-- setup.bat на том же ПК): токен при этом перезаписывается.
+create or replace function relay_enroll(
+    p_code    text,
+    p_host    text,
+    p_token   text,
+    p_os      text default null,
+    p_version text default null,
+    p_meta    jsonb default '{}'::jsonb
+) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+    c  relay_enroll_codes;
+    h  text := nullif(trim(p_host), '');
+    sh text;
+begin
+    if h is null or length(h) < 1 or length(h) > 64 then
+        return jsonb_build_object('ok', false, 'reason', 'bad_host');
+    end if;
+    if p_token is null or length(p_token) < 32 then
+        return jsonb_build_object('ok', false, 'reason', 'bad_token');
+    end if;
+
+    -- блокируем строку кода: два одновременных enroll не должны оба пройти
+    select * into c from relay_enroll_codes
+     where code_sha = encode(digest(p_code, 'sha256'), 'hex')
+     for update;
+
+    if c.code_sha is null then
+        return jsonb_build_object('ok', false, 'reason', 'no_code');
+    end if;
+
+    if c.used_at is not null and coalesce(c.used_by, '') <> h then
+        return jsonb_build_object('ok', false, 'reason', 'code_used');
+    end if;
+
+    if c.used_at is null and c.expires_at < now() then
+        return jsonb_build_object('ok', false, 'reason', 'code_expired');
+    end if;
+
+    update relay_enroll_codes
+       set used_at = coalesce(used_at, now()), used_by = h
+     where code_sha = c.code_sha;
+
+    insert into relay_hosts (hostname, os, agent_version, meta, last_seen)
+    values (h, p_os, p_version, coalesce(p_meta, '{}'::jsonb), now())
+    on conflict (hostname) do update set
+        os = coalesce(excluded.os, relay_hosts.os),
+        agent_version = coalesce(excluded.agent_version, relay_hosts.agent_version),
+        meta = relay_hosts.meta || coalesce(excluded.meta, '{}'::jsonb);
+
+    sh := encode(digest(p_token, 'sha256'), 'hex');
+    insert into relay_host_tokens (hostname, token_sha) values (h, sh)
+    on conflict (hostname) do update set token_sha = excluded.token_sha, created_at = now();
+
+    return jsonb_build_object('ok', true, 'host', h);
+end;
+$$;
+
+-- --------------------------------------------------------------- рукопожатие -
+-- Мост жив, окно открыто. Заодно закрывает «зависшие» задачи этого ПК:
+-- если мост упал посреди шага, задача не перезапустится молча, а станет error
+-- (повторное выполнение команды без спроса - хуже, чем пропущенный шаг).
+create or replace function relay_hello(
+    p_token   text,
+    p_host    text,
+    p_os      text default null,
+    p_version text default null,
+    p_meta    jsonb default null
+) returns boolean
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+    if not relay_authorize(p_token, p_host) then return false; end if;
+
+    update relay_hosts set
+        online = true,
+        last_seen = now(),
+        seen_count = seen_count + 1,
+        os = coalesce(p_os, os),
+        agent_version = coalesce(p_version, agent_version),
+        meta = meta || coalesce(p_meta, '{}'::jsonb)
+     where hostname = p_host;
+
+    update relay_tasks set
+        status = 'error',
+        finished_at = now(),
+        error = 'мост закрылся во время выполнения'
+     where status = 'claimed'
+       and claimed_by = p_host
+       and claimed_at < now() - interval '30 minutes';
+
+    return true;
+end;
+$$;
+
+-- Окно закрыто: с этой секунды задачи этому ПК не выдаются.
+create or replace function relay_bye(p_token text, p_host text)
+returns boolean
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+    if not relay_authorize(p_token, p_host) then return false; end if;
+    update relay_hosts set online = false, last_seen = now() where hostname = p_host;
+    return true;
+end;
+$$;
+
+-- --------------------------------------------------------------- очередь -----
+-- Берём задачу под условием «окно открыто и не молчит дольше 90 секунд».
+create or replace function relay_claim(p_token text, p_host text)
+returns setof relay_tasks
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+    if not relay_authorize(p_token, p_host) then
+        raise exception 'unauthorized' using errcode = 'P0001';
+    end if;
+    if not exists (select 1 from relay_hosts
+                    where hostname = p_host and online
+                      and last_seen > now() - interval '90 seconds') then
+        return;   -- окно не подтверждено: молчим, задача останется в очереди
+    end if;
+
+    return query
+    update relay_tasks set
+        status = 'claimed', claimed_by = p_host, claimed_at = now(),
+        attempts = attempts + 1
+     where id = (
+        select id from relay_tasks
+         where status = 'queued'
+           and (target_host is null or target_host = p_host)
+         order by created_at
+         limit 1
+         for update skip locked
+     )
+    returning *;
+end;
+$$;
+
+-- Шаг выполнен: пишем в журнал сразу, не дожидаясь конца задачи.
+create or replace function relay_step(
+    p_token  text,
+    p_host   text,
+    p_task   uuid,
+    p_action text,
+    p_status text,
+    p_output text default null,
+    p_ms     int default null
+) returns boolean
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+    if not relay_authorize(p_token, p_host) then return false; end if;
+    insert into relay_steps (task_id, hostname, action, status, output, ms)
+    values (p_task, p_host, p_action, p_status, left(coalesce(p_output, ''), 20000), p_ms);
+    return true;
+end;
+$$;
+
+-- Итог задачи.
+create or replace function relay_report(
+    p_token  text,
+    p_host   text,
+    p_task   uuid,
+    p_status text,
+    p_result jsonb default '{}'::jsonb,
+    p_error  text default null
+) returns boolean
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+    if not relay_authorize(p_token, p_host) then return false; end if;
+    if p_status not in ('ok', 'error', 'rejected') then
+        raise exception 'bad status %', p_status using errcode = 'P0001';
+    end if;
+    update relay_tasks set
+        status = p_status,
+        finished_at = now(),
+        result = coalesce(p_result, '{}'::jsonb),
+        error = p_error
+     where id = p_task
+       and (claimed_by is null or claimed_by = p_host);
+    return found;
+end;
+$$;
+
+-- ----------------------------------------------------------------- файлы -----
+create or replace function relay_blob_get(p_token text, p_host text, p_name text)
+returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare b relay_blobs;
+begin
+    if not relay_authorize(p_token, p_host) then
+        return jsonb_build_object('ok', false, 'reason', 'unauthorized');
+    end if;
+    select * into b from relay_blobs where name = p_name;
+    if b.name is null then
+        return jsonb_build_object('ok', false, 'reason', 'not_found');
+    end if;
+    return jsonb_build_object('ok', true, 'body', b.body);
+end;
+$$;
+
+create or replace function relay_upload_put(
+    p_token text,
+    p_host  text,
+    p_task  uuid,
+    p_name  text,
+    p_body  text
+) returns boolean
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+    if not relay_authorize(p_token, p_host) then return false; end if;
+    if length(coalesce(p_body, '')) > 8388608 then   -- 8 МБ base64 (~6 МБ файла)
+        raise exception 'file too large' using errcode = 'P0001';
+    end if;
+    insert into relay_uploads (task_id, hostname, name, body)
+    values (p_task, p_host, p_name, p_body);
+    return true;
+end;
+$$;
+
+-- ------------------------------------------------------------ права доступа --
+-- Таблицы: закрыты полностью. anon не читает и не пишет ничего.
+alter table relay_hosts         enable row level security;
+alter table relay_host_tokens   enable row level security;
+alter table relay_enroll_codes  enable row level security;
+alter table relay_tasks         enable row level security;
+alter table relay_steps         enable row level security;
+alter table relay_blobs         enable row level security;
+alter table relay_uploads       enable row level security;
+
+revoke all on table relay_hosts        from anon, authenticated;
+revoke all on table relay_host_tokens  from anon, authenticated;
+revoke all on table relay_enroll_codes from anon, authenticated;
+revoke all on table relay_tasks        from anon, authenticated;
+revoke all on table relay_steps        from anon, authenticated;
+revoke all on table relay_blobs        from anon, authenticated;
+revoke all on table relay_uploads      from anon, authenticated;
+revoke all on sequence relay_steps_id_seq   from anon, authenticated;
+revoke all on sequence relay_uploads_id_seq from anon, authenticated;
+
+-- Функции: сначала снимаем EXECUTE с PUBLIC (Postgres выдаёт его по умолчанию),
+-- потом выдаём точечно anon. relay_authorize наружу не отдаём вообще.
+-- ВАЖНО: Supabase выдаёт anon явный EXECUTE на каждую новую функцию в public
+-- через ALTER DEFAULT PRIVILEGES, поэтому revoke только с PUBLIC недостаточно —
+-- внутреннюю функцию надо отзывать у anon и authenticated поимённо.
+revoke all on function relay_authorize(text, text) from public;
+revoke all on function relay_authorize(text, text) from anon, authenticated;
+
+revoke all on function relay_enroll(text, text, text, text, text, jsonb) from public;
+revoke all on function relay_hello(text, text, text, text, jsonb) from public;
+revoke all on function relay_bye(text, text) from public;
+revoke all on function relay_claim(text, text) from public;
+revoke all on function relay_step(text, text, uuid, text, text, text, int) from public;
+revoke all on function relay_report(text, text, uuid, text, jsonb, text) from public;
+revoke all on function relay_blob_get(text, text, text) from public;
+revoke all on function relay_upload_put(text, text, uuid, text, text) from public;
+
+grant execute on function relay_enroll(text, text, text, text, text, jsonb) to anon;
+grant execute on function relay_hello(text, text, text, text, jsonb) to anon;
+grant execute on function relay_bye(text, text) to anon;
+grant execute on function relay_claim(text, text) to anon;
+grant execute on function relay_step(text, text, uuid, text, text, text, int) to anon;
+grant execute on function relay_report(text, text, uuid, text, jsonb, text) to anon;
+grant execute on function relay_blob_get(text, text, text) to anon;
+grant execute on function relay_upload_put(text, text, uuid, text, text) to anon;
+
+-- ============================================================================
+-- Операции (делаются из песочницы через коннектор, service role)
+-- ============================================================================
+-- 1) выпустить код регистрации на сутки:
+--    insert into relay_enroll_codes (code_sha, note, expires_at)
+--    values (encode(digest('<КОД>','sha256'),'hex'), 'первый запуск', now() + interval '1 day');
+--
+-- 2) поставить задачу:
+--    insert into relay_tasks (kind, title, steps) values
+--      ('probe', 'ping', '[{"action":"ps","code":"$env:COMPUTERNAME; $PSVersionTable.PSVersion.ToString()"}]');
+--
+-- 3) забрать результат:
+--    select id, status, result, error from relay_tasks order by created_at desc limit 5;
+--    select action, status, ms, left(output, 400) from relay_steps
+--     where task_id = '<id>' order by id;
+--
+-- 4) положить файл для шага file:
+--    insert into relay_blobs (name, body) values ('hello.ps1', '<base64>')
+--    on conflict (name) do update set body = excluded.body, updated_at = now();
+--
+-- 5) забрать файл, отданный шагом pull:
+--    select name, body from relay_uploads order by id desc limit 1;
+-- ============================================================================
