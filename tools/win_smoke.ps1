@@ -15,7 +15,8 @@
       4. сквозной прогон шагов через CLI: ps, python, exec, file (utf8 и 1251),
          download и оба вида плагинов;
       5. провал шага останавливает задачу и даёт ненулевой код;
-      6. status / plugins / stop запускаются и возвращают 0.
+      6. status / plugins / stop запускаются и возвращают 0;
+      7. tools\shot.ps1 отвечает на -SelfTest (снимок без экрана и сети).
 
     Логи job-а на GitHub бывают недоступны, поэтому каждая проблема печатается
     ещё и как аннотация `::error title=win_smoke::` — она приходит в check-run и
@@ -251,6 +252,21 @@ function Check-Cli {
     }
 }
 
+function Check-Shot {
+    Section 'снимок экрана'
+    $shotFile = Join-Path $RepoRoot 'tools\shot.ps1'
+    if (-not (Test-Path $shotFile)) { Fail 'нет tools\shot.ps1'; return }
+    # -SelfTest: без экрана и без сети. Проверяем то, что ломается чаще всего —
+    # что файл вообще читается (BOM/AMSI) и что сборки грузятся reflection-ом.
+    $hostExe = (Get-Process -Id $PID).Path
+    $out = & $hostExe -NoProfile -ExecutionPolicy Bypass -File $shotFile -SelfTest 2>&1 | Out-String
+    if ($LASTEXITCODE -eq 0 -and $out -match 'selftest ok') {
+        Pass 'shot.ps1 -SelfTest'
+    } else {
+        Fail ('shot.ps1 -SelfTest: код ' + $LASTEXITCODE + ' | ' + (Sub $out 300))
+    }
+}
+
 Write-Host ''
 Write-Host ('  relay - smoke on ' + $PSVersionTable.PSVersion + ' / ' + [Environment]::OSVersion.VersionString) -ForegroundColor White
 Write-Host ('::notice title=win_smoke::start: PowerShell {0} / {1}' -f $PSVersionTable.PSVersion, [Environment]::OSVersion.VersionString)
@@ -301,6 +317,7 @@ try {
     Check-Steps
     Check-Failure
     Check-Cli
+    Check-Shot
 
     Write-Host ''
     $total = $script:Passed + $script:Failed

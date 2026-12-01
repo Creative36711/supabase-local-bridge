@@ -21,6 +21,11 @@
 --     запуска он мертв, и для переустановки выпускается новый.
 --   * ПК не может взять задачу, если он не «в окне»: relay_claim требует
 --     свежий last_seen (МОСТ ОТКРЫТ). Закрыл окно → задачи не берутся.
+--   * Задача принадлежит тому ПК, который её взял: чужой отчёт и чужие шаги
+--     отклоняются. Взятие — это аренда: мост продлевает её каждым
+--     сердцебиением, а задача без продления 10 минут возвращается в очередь.
+--     Так второй агент (или второй мост) не может ни заклинить очередь, ни
+--     перезаписать чужой результат.
 --
 -- Применить на чистом проекте: целиком этот файл (create_migration или psql).
 -- ============================================================================
@@ -76,9 +81,11 @@ create table if not exists relay_tasks (
     finished_at timestamptz,
     attempts    int not null default 0,
     result      jsonb,
-    error       text
+    error       text,
+    created_by  text                                   -- метка автора задачи, свободная
 );
 create index if not exists relay_tasks_queue_idx on relay_tasks (status, created_at);
+create index if not exists relay_tasks_author_idx on relay_tasks (created_by, created_at desc);
 create index if not exists relay_tasks_target_idx on relay_tasks (target_host, status);
 
 -- журнал шагов: чтобы видеть прогресс длинной задачи, не дожидаясь конца
@@ -208,13 +215,12 @@ begin
         meta = meta || coalesce(p_meta, '{}'::jsonb)
      where hostname = p_host;
 
-    update relay_tasks set
-        status = 'error',
-        finished_at = now(),
-        error = 'мост закрылся во время выполнения'
+    -- аренда: пока окно открыто, задачи этого ПК живы. Просроченные не трогаем —
+    -- их вернёт в очередь relay_claim, иначе упавший мост держал бы задачу вечно.
+    update relay_tasks set claimed_at = now()
      where status = 'claimed'
        and claimed_by = p_host
-       and claimed_at < now() - interval '30 minutes';
+       and claimed_at > now() - interval '10 minutes';
 
     return true;
 end;
@@ -246,6 +252,18 @@ begin
         return;   -- окно не подтверждено: молчим, задача останется в очереди
     end if;
 
+    -- страховка на несколько агентов сразу: задача, которую мост взял и бросил
+    -- (упал, уснул, закрылся), не висит в claimed вечно. Три неудачных взятия —
+    -- это уже не случайность, дальше задачу не выдаём.
+    update relay_tasks set
+        status = case when attempts >= 3 then 'error' else 'queued' end,
+        claimed_by = null,
+        claimed_at = null,
+        finished_at = case when attempts >= 3 then now() else null end,
+        error = case when attempts >= 3 then 'сдано: мост трижды не отчитался' else error end
+     where status = 'claimed'
+       and claimed_at < now() - interval '10 minutes';
+
     return query
     update relay_tasks set
         status = 'claimed', claimed_by = p_host, claimed_at = now(),
@@ -253,6 +271,7 @@ begin
      where id = (
         select id from relay_tasks
          where status = 'queued'
+           and attempts < 3
            and (target_host is null or target_host = p_host)
          order by created_at
          limit 1
@@ -275,6 +294,10 @@ create or replace function relay_step(
 language plpgsql security definer set search_path = public, extensions as $$
 begin
     if not relay_authorize(p_token, p_host) then return false; end if;
+    -- шаг пишет только тот, кто держит задачу; заодно продлеваем аренду
+    update relay_tasks set claimed_at = now()
+     where id = p_task and status = 'claimed' and claimed_by = p_host;
+    if not found then return false; end if;
     insert into relay_steps (task_id, hostname, action, status, output, ms)
     values (p_task, p_host, p_action, p_status, left(coalesce(p_output, ''), 20000), p_ms);
     return true;
@@ -302,7 +325,8 @@ begin
         result = coalesce(p_result, '{}'::jsonb),
         error = p_error
      where id = p_task
-       and (claimed_by is null or claimed_by = p_host);
+       and status = 'claimed'
+       and claimed_by = p_host;
     return found;
 end;
 $$;
@@ -397,7 +421,7 @@ grant execute on function relay_upload_put(text, text, uuid, text, text) to anon
 --    values (encode(digest('<КОД>','sha256'),'hex'), 'первый запуск', now() + interval '1 day');
 --
 -- 2) поставить задачу:
---    insert into relay_tasks (kind, title, steps) values
+--    insert into relay_tasks (kind, title, steps, created_by) values
 --      ('probe', 'ping', '[{"action":"ps","code":"$env:COMPUTERNAME; $PSVersionTable.PSVersion.ToString()"}]');
 --
 -- 3) забрать результат:
