@@ -1,5 +1,5 @@
 @echo off
-rem relay — stop the session. ASCII only.
+rem relay - stop the session. ASCII only.
 setlocal
 cd /d "%~dp0"
 if not exist "bridge\bridge.ps1" (

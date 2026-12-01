@@ -1,5 +1,5 @@
 @echo off
-rem relay — pull the newest code. ASCII only.
+rem relay - pull the newest code. ASCII only.
 setlocal
 cd /d "%~dp0"
 if not exist "bridge\bridge.ps1" (

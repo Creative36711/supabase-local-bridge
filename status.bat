@@ -1,5 +1,5 @@
 @echo off
-rem relay — show state. ASCII only.
+rem relay - show state. ASCII only.
 setlocal
 cd /d "%~dp0"
 if not exist "bridge\bridge.ps1" (
