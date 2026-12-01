@@ -35,17 +35,31 @@ $script:TmpRoot = Join-Path $RepoRoot 'tests\tmp'
 
 $script:Passed = 0
 $script:Failed = 0
+$script:FailureList = New-Object System.Collections.ArrayList
+$script:DiagList = New-Object System.Collections.ArrayList
 
 function Pass($Text) {
     Write-Host ('  [ok]   ' + $Text) -ForegroundColor Green
     $script:Passed++
 }
 
+function Sub($Text, $Max) {
+    $flat = ([string]$Text -replace "`r?`n", ' // ')
+    if ($flat.Length -gt $Max) { $flat = $flat.Substring(0, $Max) + '...' }
+    return $flat
+}
+
+# GitHub показывает не больше 10 аннотаций-ошибок на шаг, поэтому провалы
+# копятся и уходят одной аннотацией в конце — иначе хвост списка теряется.
 function Fail($Text) {
     $flat = ([string]$Text -replace "`r?`n", ' | ')
     Write-Host ('  [FAIL] ' + $flat) -ForegroundColor Red
-    Write-Host ('::error title=win_smoke::' + $flat)
+    $null = $script:FailureList.Add($flat)
     $script:Failed++
+}
+
+function Diag($Label, $Text) {
+    $null = $script:DiagList.Add($Label + ': ' + (Sub $Text 1200))
 }
 
 function Section($Text) {
@@ -177,6 +191,8 @@ function Check-Steps {
     if (Test-Path $script:TmpRoot) { Remove-Item $script:TmpRoot -Recurse -Force -ErrorAction SilentlyContinue }
 
     $r = Invoke-BridgeCli @('task', '-TaskFile', $script:SmokeOk)
+    Diag 'task exit' ([string]$r.code)
+    Diag 'вывод task' ($r.lines -join ' // ')
     if ($r.code -eq 0) { Pass 'все шаги прошли (exit 0)' }
     else {
         Fail ('прогон шагов вернул ' + $r.code)
@@ -290,10 +306,14 @@ try {
     $total = $script:Passed + $script:Failed
     if ($script:Failed -gt 0) {
         Write-Host ('  ПРОВАЛОВ: {0} из {1}' -f $script:Failed, $total) -ForegroundColor Red
-        Write-Host ('::error title=win_smoke::провалов {0} из {1}' -f $script:Failed, $total)
+        $agg = 'провалов {0} из {1} :: {2}' -f $script:Failed, $total, ($script:FailureList -join ' ;; ')
+        if ($script:DiagList.Count -gt 0) { $agg = $agg + ' ;; ' + ($script:DiagList -join ' ;; ') }
+        Write-Host ('::error title=win_smoke::' + (Sub $agg 6000))
     } else {
         Write-Host ('  всё чисто: {0} проверок' -f $script:Passed) -ForegroundColor Green
-        Write-Host ('::notice title=win_smoke::всё чисто: {0} проверок' -f $script:Passed)
+        $note = 'всё чисто: {0} проверок' -f $script:Passed
+        if ($script:DiagList.Count -gt 0) { $note = $note + ' ;; ' + ($script:DiagList -join ' ;; ') }
+        Write-Host ('::notice title=win_smoke::' + (Sub $note 3000))
         $script:Code = 0
     }
 } catch {
@@ -302,7 +322,8 @@ try {
     Write-Host $_.InvocationInfo.PositionMessage -ForegroundColor DarkYellow
     Write-Host $_.ScriptStackTrace -ForegroundColor DarkYellow
     $flat = (([string]$_.Exception.Message + ' @ ' + [string]$_.InvocationInfo.PositionMessage) -replace "`r?`n", ' | ')
-    Write-Host ('::error title=win_smoke-crash::' + $flat)
+    if ($script:FailureList.Count -gt 0) { $flat = $flat + ' || до падения: ' + ($script:FailureList -join ' ;; ') }
+    Write-Host ('::error title=win_smoke-crash::' + (Sub $flat 6000))
     $script:Code = 1
 }
 

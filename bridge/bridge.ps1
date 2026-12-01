@@ -1483,8 +1483,12 @@ function Mode-Task {
     if (-not $TaskFile) { Err 'укажи -TaskFile путь.json'; return 1 }
     if (-not [IO.Path]::IsPathRooted($TaskFile)) { $TaskFile = Join-Path (Get-Location).Path $TaskFile }
     if (-not [IO.File]::Exists($TaskFile)) { Err ('нет файла ' + $TaskFile); return 1 }
-    $doc = Read-Json $TaskFile
-    if (-not $doc) { Err 'файл не читается как JSON'; return 1 }
+    $doc = $null
+    try { $doc = Read-Json $TaskFile } catch { Err ('не удалось прочитать файл: ' + $_.Exception.Message); return 1 }
+    if (-not $doc) {
+        try { $doc = (Read-Text $TaskFile) | ConvertFrom-Json } catch { Err ('файл не читается как JSON: ' + $_.Exception.Message); return 1 }
+    }
+    if (-not $doc) { Err ('в файле нет задачи: ' + $TaskFile); return 1 }
     $null = Import-Plugins
     Say ''
     Say ('  локальный прогон: ' + $TaskFile) 'White'
