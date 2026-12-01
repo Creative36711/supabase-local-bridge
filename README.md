@@ -53,7 +53,8 @@ config/channel.json                        публичная часть кан�
 db/channel.sql                             схема канала: таблицы, функции, права
 plugins/                                   примеры плагинов (hello, echo)
 tests/                                     задачи для сквозного прогона шагов
-tools/shot.ps1                           снимок экрана + загрузка в Drive
+tools/shot.ps1                           снимок экрана (без сети)
+tools/drive-put.ps1                      загрузка файла в Drive по URL сессии
 tools/check.py                             проверки репозитория без Windows
 tools/win_smoke.ps1                        проверка на настоящей Windows
 docs/                                      архитектура, формат шагов, плагины, безопасность
@@ -69,7 +70,8 @@ docs/                                      архитектура, формат 
 
 ```
 ассистент: сессия загрузки (одноразовый URL)
-ПК:        tools\shot.ps1 -Url <URL>   -> снимок + PUT в Drive
+ПК:        tools\shot.ps1        -> снимок
+ПК:        tools\drive-put.ps1   -> PUT в Drive
 ассистент: download_file -> смотрю глазами
 ```
 
