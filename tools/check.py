@@ -7,7 +7,8 @@
    затенение параметров.
 2. `.bat` — CRLF (cmd с LF ломается на метках и `if errorlevel`).
 3. `config/channel.json` — есть url и key.
-4. `db/*.sql` — нет доменных слов: канал не должен знать про задачи.
+4. `db/`, `bridge/`, `tools/` — нет доменных слов: ядро не знает про задачи.
+5. `.mjs` — синтаксис через `node --check` (если в системе есть node).
 5. `bridge/bridge.ps1` — бюджет размера: ядро не растёт, новое идёт в плагины.
 
 Запуск:
@@ -30,10 +31,10 @@ ROOT = Path(__file__).resolve().parent.parent
 # Слова, которых не должно быть в ядре: если появились, значит в ядро протёк
 # домен конкретной задачи. Ровно эту ошибку мы разбирали в bfme-mod.
 FORBIDDEN = ['bfme', 'map_dir', 'map_artifacts', 'lotr', 'isengard', 'helms', 'sageini']
-FORBIDDEN_SCOPE = ['db/', 'bridge/']
+FORBIDDEN_SCOPE = ['db/', 'bridge/', 'tools/']
 
 # Файлы, где доменные имена — это данные уборки/миграции, а не протёкший домен.
-ALLOW_DOMAIN = {'db/legacy-drop.sql', 'bridge/legacy.json'}
+ALLOW_DOMAIN = {'db/legacy-drop.sql', 'bridge/legacy.json', 'tools/check.py'}
 
 # Бюджет считается по строкам кода: пустые строки и комментарии не наказываются.
 # Смысл — не дать ядру тихо обрасти логикой: новое место для логики это плагин.
@@ -117,6 +118,24 @@ def check_syntax(text: str, name: str) -> list[str]:
     return out
 
 
+def check_js() -> list[str]:
+    """Node-файлы: только синтаксис. Если node нет — проверка пропускается, а не падает."""
+    import shutil
+    import subprocess
+    node = shutil.which('node')
+    if not node:
+        print('   node не найден: синтаксис .mjs не проверен')
+        return []
+    out = []
+    for path in sorted(ROOT.rglob('*.mjs')):
+        rel = str(path.relative_to(ROOT))
+        res = subprocess.run([node, '--check', str(path)], capture_output=True, text=True)
+        if res.returncode != 0:
+            first = (res.stderr.strip().splitlines() or ['?'])[-1]
+            out.append(f'{rel}: синтаксис: {first[:160]}')
+    return out
+
+
 def check_channel_config() -> list[str]:
     path = ROOT / 'config' / 'channel.json'
     if not path.exists():
@@ -194,6 +213,7 @@ def main(argv: list[str]) -> int:
                 problems.append(f'{rel}:{i}: не-ASCII в .bat ({line.strip()[:40]})')
 
     problems += check_channel_config()
+    problems += check_js()
     problems += check_boundary()
     problems += check_budget()
 
