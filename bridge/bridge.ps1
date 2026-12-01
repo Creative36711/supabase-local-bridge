@@ -746,22 +746,33 @@ function Import-Plugins {
                 $moduleName = 'relay-plugin-' + $id
                 $existing = Get-Module -Name $moduleName -ErrorAction SilentlyContinue
                 if ($existing) { Remove-Module $existing -Force -ErrorAction SilentlyContinue }
-                $module = New-Module -Name $moduleName -ArgumentList $psPath -ScriptBlock {
-                    param($Path)
+                # API плагин получает как свои функции. Две тонкости, обе всплыли
+                # на настоящей Windows: функции кладутся в область плагина до
+                # загрузки его файла и строго внутри самого New-Module (снаружи
+                # Set-Item попадал в область моста, и Reply звал сам себя — call
+                # depth overflow); плюс каждый прокси привязан к своей функции
+                # замыканием, поэтому совпадение имён уже ничего не ломает.
+                $fnReply     = Get-Command 'Reply' -CommandType Function
+                $fnPluginDir = Get-Command 'Get-PluginDir' -CommandType Function
+                $fnSettings  = Get-Command 'Get-PluginSettings' -CommandType Function
+                $fnLog       = Get-Command 'Write-PluginLog' -CommandType Function
+                $fnGetBlob   = Get-Command 'Get-BlobText' -CommandType Function
+                $fnPutBlob   = Get-Command 'Put-BlobText' -CommandType Function
+                $api = @{
+                    'Reply'         = { param($Status = 'ok', $Output = '', $Extra = $null) & $fnReply $Status $Output $Extra }.GetNewClosure()
+                    'Get-PluginDir' = { param($Plugin) & $fnPluginDir $Plugin }.GetNewClosure()
+                    'Get-Settings'  = { & $fnSettings }.GetNewClosure()
+                    'Write-Log'     = { param($Message) & $fnLog $Message }.GetNewClosure()
+                    'Get-Blob'      = { param($Name) & $fnGetBlob $Name }.GetNewClosure()
+                    'Put-Blob'      = { param($Name, $Body) & $fnPutBlob $Name $Body }.GetNewClosure()
+                }
+                $module = New-Module -Name $moduleName -ArgumentList @($psPath, $api) -ScriptBlock {
+                    param($Path, $BridgeApi)
+                    foreach ($key in $BridgeApi.Keys) {
+                        Set-Item -Path ('function:' + $key) -Value $BridgeApi[$key]
+                    }
                     . $Path
                 } | Import-Module -PassThru -Force -DisableNameChecking
-
-                # функции моста кладём прямо в область видимости плагина: тогда
-                # плагин зовёт Reply/Get-Settings как свои, а не через хеш-таблицу
-                $api = @{
-                    'Reply'         = { param($Status = 'ok', $Output = '', $Extra = $null) Reply $Status $Output $Extra }
-                    'Get-PluginDir' = { param($Plugin) Get-PluginDir $Plugin }
-                    'Get-Settings'  = { Get-PluginSettings }
-                    'Write-Log'     = { param($Message) Write-PluginLog $Message }
-                    'Get-Blob'      = { param($Name) Get-BlobText $Name }
-                    'Put-Blob'      = { param($Name, $Body) Put-BlobText $Name $Body }
-                }
-                & $module { param($t) foreach ($k in $t.Keys) { Set-Item -Path ('function:' + $k) -Value $t[$k] } } $api
 
                 $script:PluginContext = @{ id = $id; dir = $dir; settings = $settings }
                 $hasInit = & $module { param($n) [bool](Get-Command $n -ErrorAction SilentlyContinue) } 'Initialize-RelayPlugin'
