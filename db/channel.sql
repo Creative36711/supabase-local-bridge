@@ -272,6 +272,9 @@ begin
         select id from relay_tasks
          where status = 'queued'
            and attempts < 3
+           -- задача без шагов — не задача для ПК: это карточка ручной работы
+           -- (аудит, ревью, подпись). Мост её не берёт и не может «выполнить».
+           and jsonb_array_length(steps) > 0
            and (target_host is null or target_host = p_host)
          order by created_at
          limit 1
