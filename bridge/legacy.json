@@ -1,0 +1,17 @@
+{
+  "_note": "Данные миграции со старого моста, а не код. Мост не должен знать доменных имён, поэтому имена задач планировщика и шаблоны процессов лежат здесь. Один раз при первом запуске мост снимает задачи и гасит процессы: иначе на ПК окажутся два моста сразу. После успешной миграции ставится отметка %USERPROFILE%\\relay\\migrated.flag и файл больше не читается.",
+  "scheduled_tasks": [
+    "desktop-bridge-watchdog",
+    "BFME map bridge agent",
+    "BFME map bridge agent watchdog"
+  ],
+  "process_patterns": [
+    "bfme-mod",
+    "bfme-agent",
+    "desktop-bridge\\\\bridge\\.ps1"
+  ],
+  "profile_dirs": [
+    "%USERPROFILE%\\desktop-bridge",
+    "%USERPROFILE%\\bfme-agent"
+  ]
+}

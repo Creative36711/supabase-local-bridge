@@ -1,2 +1,7 @@
-# Auto detect text files and perform LF normalization
+# Автоопределение текста, но переводы строк — байт в байт.
 * text=auto
+
+# PowerShell 5.1 читает .ps1 без BOM как ANSI: кириллица ломает парсер.
+# Поэтому .ps1 едет с BOM и CRLF и не должен нормализоваться git'ом.
+*.ps1 -text
+*.bat -text
