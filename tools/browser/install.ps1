@@ -1,4 +1,4 @@
-﻿# Один раз на ПК: поставить Node-зависимость и браузер для tools\browser\agent.mjs.
+﻿# Один раз на ПК: поставить Node-зависимость и браузеры для tools\browser\agent.mjs.
 # Запуск:  powershell -ExecutionPolicy Bypass -File tools\browser\install.ps1
 # Повторный запуск безопасен. Ключей и аккаунтов здесь нет.
 param([switch]$NoBrowser)
