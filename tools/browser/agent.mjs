@@ -2,8 +2,15 @@
 // Браузер по заказу: один постоянный профиль, один прогон, один ответ.
 //
 //   node agent.mjs --self              что здесь есть (node, playwright, браузер)
+//   node agent.mjs --profiles          какие профили уже заведены
+//   node agent.mjs --login acc2        открыть профиль, дать человеку войти, закрыть
 //   node agent.mjs job.json            выполнить заказ из файла
 //                                      (пути действий — от каталога заказа)
+//
+// Профиль — это и есть «контейнер»: отдельный каталог с куками и входами.
+// В заказе пишется либо имя ("profile": "acc2" -> %USERPROFILE%\relay\profiles\acc2),
+// либо полный путь. Один профиль = один аккаунт, одновременно — не больше
+// одного прогона на профиль и не больше N браузеров на машину (RELAY_BROWSER_MAX).
 //
 // Заказ — это данные, как и шаг задачи:
 //
@@ -27,7 +34,7 @@
 
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
@@ -42,9 +49,32 @@ const log = (msg) => { process.stderr.write('[browser] ' + msg + '\n'); };
 const sha = (buf) => createHash('sha256').update(buf).digest('hex').slice(0, 16);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const PROFILES = path.join(os.homedir(), 'relay', 'profiles');
+
 function profileDir(given) {
   if (!given) return path.join(os.homedir(), 'relay', 'profile');
+  // имя без разделителей — это метка аккаунта, а не путь
+  if (!/[\\/:]/.test(given) && !given.startsWith('.')) return path.join(PROFILES, given);
   return given.replace(/^%USERPROFILE%/, os.homedir()).replace(/^~/, os.homedir());
+}
+
+function listProfiles() {
+  const seen = [];
+  const add = (dir, name) => {
+    if (!existsSync(dir)) return;
+    let at = 0;
+    try { at = Number(readFileSync(path.join(dir, 'agent.lock'), 'utf8').trim() || 0); } catch { /* не запускался */ }
+    seen.push({ name, dir, lastRun: at ? new Date(at).toISOString() : null });
+  };
+  add(path.join(os.homedir(), 'relay', 'profile'), 'default');
+  if (existsSync(PROFILES)) {
+    for (const name of subdirs(PROFILES)) add(path.join(PROFILES, name), name);
+  }
+  out({ ok: true, profiles: seen, max: maxBrowsers() });
+}
+
+function subdirs(dir) {
+  return readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
 }
 
 function loadPlaywright() {
@@ -84,6 +114,39 @@ function lock(dir) {
   return file;
 }
 
+const GLOBAL_LOCK = path.join(HOME, 'browsers.json');
+
+function maxBrowsers() {
+  const n = Number(process.env.RELAY_BROWSER_MAX || 1);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 1;
+}
+
+function alive(pid) {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+// Машина с 8 ГБ не тянет пять Chromium: каждый профиль — отдельный процесс
+// на 200-400 МБ. Поэтому параллельность ограничена, а не «сколько попросят».
+function globalLock(profile) {
+  let list = [];
+  try { list = JSON.parse(readFileSync(GLOBAL_LOCK, 'utf8')); } catch { /* первый запуск */ }
+  list = list.filter((e) => e && alive(e.pid) && Date.now() - e.at < LOCK_STALE_MS);
+  if (list.length >= maxBrowsers()) return null;
+  const me = { pid: process.pid, at: Date.now(), profile };
+  list.push(me);
+  mkdirSync(HOME, { recursive: true });
+  writeFileSync(GLOBAL_LOCK, JSON.stringify(list));
+  return me;
+}
+
+function globalUnlock(me) {
+  try {
+    const list = JSON.parse(readFileSync(GLOBAL_LOCK, 'utf8'))
+      .filter((e) => e && e.pid !== me.pid && alive(e.pid));
+    writeFileSync(GLOBAL_LOCK, JSON.stringify(list));
+  } catch { /* уже пусто */ }
+}
+
 function looksChallenged(title, body) {
   const hay = ((title || '') + ' ' + (body || '')).toLowerCase();
   return CHALLENGE.some((m) => hay.includes(m));
@@ -95,9 +158,18 @@ async function run(jobPath) {
   const profile = profileDir(job.profile);
   const lockFile = lock(profile);
   if (!lockFile) return out({ ok: false, error: 'busy', detail: 'профиль занят другим прогоном' });
+  const g = globalLock(profile);
+  if (!g) {
+    rmSync(lockFile, { force: true });
+    return out({ ok: false, error: 'busy', detail: 'браузеров уже ' + maxBrowsers() + ' (RELAY_BROWSER_MAX)' });
+  }
 
   const pw = loadPlaywright();
-  if (pw.error) { rmSync(lockFile, { force: true }); return out({ ok: false, error: 'no_playwright', detail: pw.error.slice(0, 160) }); }
+  if (pw.error) {
+    rmSync(lockFile, { force: true });
+    globalUnlock(g);
+    return out({ ok: false, error: 'no_playwright', detail: pw.error.slice(0, 160) });
+  }
 
   const actions = Array.isArray(job.actions) ? job.actions : [];
   const pace = Math.max(0, Math.min(Number(job.pace ?? 3000), 15000));
@@ -187,6 +259,7 @@ async function run(jobPath) {
   } finally {
     try { if (ctx) await ctx.close(); } catch { /* уже закрыт */ }
     rmSync(lockFile, { force: true });
+    globalUnlock(g);
   }
 
   report.ms = Date.now() - started;
@@ -194,11 +267,48 @@ async function run(jobPath) {
   return report.ok ? 0 : 1;
 }
 
+// Вход в профиль — единственный режим, где браузером управляет человек.
+// Агент открывает окно и ждёт закрытия: логин, капчу и 2FA делает живой человек,
+// а не скрипт. Это и есть «заранее залогинился в каждом контейнере».
+async function login(name) {
+  const dir = profileDir(name);
+  const lockFile = lock(dir);
+  if (!lockFile) return out({ ok: false, error: 'busy', profile: dir });
+  const pw = loadPlaywright();
+  if (pw.error) { rmSync(lockFile, { force: true }); return out({ ok: false, error: 'no_playwright', detail: pw.error.slice(0, 160) }); }
+
+  const started = Date.now();
+  const limit = Math.min(Number(process.env.RELAY_LOGIN_MINUTES || 15), 60) * 60 * 1000;
+  let ctx = null;
+  let closedBy = 'timeout';
+  try {
+    ctx = await pw.chromium.launchPersistentContext(dir, { headless: false, viewport: { width: 1440, height: 900 } });
+    log('окно открыто: войдите и закройте его сами (лимит ' + Math.round(limit / 60000) + ' мин)');
+    const win = ctx.pages()[0] || await ctx.newPage();
+    await win.goto('about:blank').catch(() => {});
+    await Promise.race([
+      new Promise((r) => ctx.on('close', () => { closedBy = 'user'; r(); })),
+      sleep(limit),
+    ]);
+  } catch (err) {
+    closedBy = 'error';
+    log(String(err.message || err));
+  } finally {
+    try { if (ctx) await ctx.close(); } catch { /* закрыт человеком */ }
+    rmSync(lockFile, { force: true });
+  }
+  out({ ok: closedBy !== 'error', profile: dir, closed: closedBy, ms: Date.now() - started });
+}
+
 const arg = process.argv[2];
 if (!arg || arg === '--help' || arg === '-h') {
-  out({ ok: false, error: 'usage', detail: 'node agent.mjs --self | job.json' });
+  out({ ok: false, error: 'usage', detail: 'node agent.mjs --self | --profiles | --login <name> | job.json' });
 } else if (arg === '--self') {
   await selfCheck();
+} else if (arg === '--profiles') {
+  listProfiles();
+} else if (arg === '--login') {
+  await login(process.argv[3] || '');
 } else {
   process.exitCode = await run(arg);
 }
