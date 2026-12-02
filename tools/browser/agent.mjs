@@ -4,6 +4,7 @@
 //   node agent.mjs --self              что здесь есть (node, playwright, браузер)
 //   node agent.mjs --profiles          какие профили уже заведены
 //   node agent.mjs --login acc2        открыть профиль, дать человеку войти, закрыть
+//   RELAY_BROWSER_ENGINE=firefox ...   какой движок: chromium (по умолчанию) или firefox
 //   node agent.mjs job.json            выполнить заказ из файла
 //                                      (пути действий — от каталога заказа)
 //
@@ -50,6 +51,32 @@ const sha = (buf) => createHash('sha256').update(buf).digest('hex').slice(0, 16)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const PROFILES = path.join(os.homedir(), 'relay', 'profiles');
+const ENGINES = ['chromium', 'firefox'];
+
+function engineOf(given) {
+  const e = String(given || process.env.RELAY_BROWSER_ENGINE || 'chromium').toLowerCase();
+  if (!ENGINES.includes(e)) throw new Error('неизвестный движок ' + e);
+  return e;
+}
+
+// Каталог профиля принадлежит одному движку: Chromium и Firefox не читают
+// чужие данные, а молча создадут рядом мусор. Поэтому метка в каталоге.
+function bindEngine(dir, engine) {
+  const file = path.join(dir, '.engine');
+  if (!existsSync(file)) { mkdirSync(dir, { recursive: true }); writeFileSync(file, engine); return; }
+  const was = readFileSync(file, 'utf8').trim();
+  if (was && was !== engine) throw new Error('профиль ' + dir + ' заведён под ' + was + ', а не ' + engine);
+}
+
+function launchOptions(engine, job) {
+  const base = { headless: false, viewport: (job && job.viewport) || { width: 1440, height: 900 } };
+  if (engine === 'firefox') {
+    // у Firefox нет флага AutomationControlled; locale задаётся профилем
+    return { ...base, firefoxUserPrefs: { 'intl.accept_languages': (job && job.locale) || 'ru-RU,ru' } };
+  }
+  return { ...base, locale: (job && job.locale) || 'ru-RU',
+           args: ['--disable-blink-features=AutomationControlled'] };
+}
 
 function profileDir(given) {
   if (!given) return path.join(os.homedir(), 'relay', 'profile');
@@ -64,7 +91,9 @@ function listProfiles() {
     if (!existsSync(dir)) return;
     let at = 0;
     try { at = Number(readFileSync(path.join(dir, 'agent.lock'), 'utf8').trim() || 0); } catch { /* не запускался */ }
-    seen.push({ name, dir, lastRun: at ? new Date(at).toISOString() : null });
+    let engine = null;
+    try { engine = readFileSync(path.join(dir, '.engine'), 'utf8').trim() || null; } catch { /* не заведён */ }
+    seen.push({ name, dir, engine, lastRun: at ? new Date(at).toISOString() : null });
   };
   add(path.join(os.homedir(), 'relay', 'profile'), 'default');
   if (existsSync(PROFILES)) {
@@ -93,11 +122,15 @@ async function selfCheck() {
   let version = null;
   try { version = createRequire(path.join(HOME, 'package.json'))('playwright/package.json').version; } catch { /* необязательно */ }
   try { exe = pw.chromium.executablePath(); } catch { /* браузер не скачан */ }
+  const has = (name) => {
+    try { const p = pw[name].executablePath(); return Boolean(p && existsSync(p)); } catch { return false; }
+  };
   out({
     ok: Boolean(exe && existsSync(exe)),
     node: process.version,
     playwright: version,
-    chromium: Boolean(exe && existsSync(exe)),
+    chromium: has('chromium'),
+    firefox: has('firefox'),
     profile: profileDir(process.env.RELAY_PROFILE),
   });
 }
@@ -156,6 +189,9 @@ async function run(jobPath) {
   const job = JSON.parse(readFileSync(jobPath, 'utf8'));
   const dir = path.resolve(path.dirname(jobPath));
   const profile = profileDir(job.profile);
+  let engine;
+  try { engine = engineOf(job.engine); bindEngine(profile, engine); }
+  catch (err) { return out({ ok: false, error: 'engine', detail: String(err.message || err) }); }
   const lockFile = lock(profile);
   if (!lockFile) return out({ ok: false, error: 'busy', detail: 'профиль занят другим прогоном' });
   const g = globalLock(profile);
@@ -173,17 +209,12 @@ async function run(jobPath) {
 
   const actions = Array.isArray(job.actions) ? job.actions : [];
   const pace = Math.max(0, Math.min(Number(job.pace ?? 3000), 15000));
-  const report = { ok: true, profile, actions: [] };
+  const report = { ok: true, engine, profile, actions: [] };
   let ctx = null;
   const started = Date.now();
 
   try {
-    ctx = await pw.chromium.launchPersistentContext(profile, {
-      headless: false,                       // видимый: это чужой рабочий стол, а не ферма
-      viewport: job.viewport || { width: 1440, height: 900 },
-      locale: job.locale || 'ru-RU',
-      args: ['--disable-blink-features=AutomationControlled'],
-    });
+    ctx = await pw[engine].launchPersistentContext(profile, launchOptions(engine, job));
     const page = ctx.pages()[0] || await ctx.newPage();
     let navs = 0;
 
@@ -272,6 +303,9 @@ async function run(jobPath) {
 // а не скрипт. Это и есть «заранее залогинился в каждом контейнере».
 async function login(name) {
   const dir = profileDir(name);
+  let engine;
+  try { engine = engineOf(process.env.RELAY_BROWSER_ENGINE); bindEngine(dir, engine); }
+  catch (err) { return out({ ok: false, error: 'engine', detail: String(err.message || err) }); }
   const lockFile = lock(dir);
   if (!lockFile) return out({ ok: false, error: 'busy', profile: dir });
   const pw = loadPlaywright();
@@ -282,7 +316,7 @@ async function login(name) {
   let ctx = null;
   let closedBy = 'timeout';
   try {
-    ctx = await pw.chromium.launchPersistentContext(dir, { headless: false, viewport: { width: 1440, height: 900 } });
+    ctx = await pw[engine].launchPersistentContext(dir, launchOptions(engine, null));
     log('окно открыто: войдите и закройте его сами (лимит ' + Math.round(limit / 60000) + ' мин)');
     const win = ctx.pages()[0] || await ctx.newPage();
     await win.goto('about:blank').catch(() => {});
@@ -297,7 +331,7 @@ async function login(name) {
     try { if (ctx) await ctx.close(); } catch { /* закрыт человеком */ }
     rmSync(lockFile, { force: true });
   }
-  out({ ok: closedBy !== 'error', profile: dir, closed: closedBy, ms: Date.now() - started });
+  out({ ok: closedBy !== 'error', engine, profile: dir, closed: closedBy, ms: Date.now() - started });
 }
 
 const arg = process.argv[2];
