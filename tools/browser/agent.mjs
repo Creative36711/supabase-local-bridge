@@ -5,6 +5,7 @@
 //   node agent.mjs --profiles          какие профили уже заведены
 //   node agent.mjs --login acc2        открыть профиль, дать человеку войти, закрыть
 //   node agent.mjs --open acc2 <url>   открыть окно и оставить его человеку
+//   node agent.mjs --attach 9222 job.json   работать в уже открытом окне (Chromium)
 //   RELAY_BROWSER_ENGINE=firefox ...   какой движок: chromium (по умолчанию) или firefox
 //   node agent.mjs job.json            выполнить заказ из файла
 //                                      (пути действий — от каталога заказа)
@@ -75,8 +76,12 @@ function launchOptions(engine, job) {
     // у Firefox нет флага AutomationControlled; locale задаётся профилем
     return { ...base, firefoxUserPrefs: { 'intl.accept_languages': (job && job.locale) || 'ru-RU,ru' } };
   }
-  return { ...base, locale: (job && job.locale) || 'ru-RU',
-           args: ['--disable-blink-features=AutomationControlled'] };
+  const args = ['--disable-blink-features=AutomationControlled'];
+  // Chrome 136+ игнорирует порт отладки, если профиль «по умолчанию», поэтому
+  // порт открывается только на явном каталоге профиля — он у нас всегда явный.
+  const port = Number(process.env.RELAY_CDP_PORT || 0);
+  if (port > 0) args.push('--remote-debugging-port=' + port);
+  return { ...base, locale: (job && job.locale) || 'ru-RU', args };
 }
 
 function profileDir(given) {
@@ -381,9 +386,77 @@ async function openWindow(name, url) {
   }
 }
 
+// Работа в уже открытом окне. Только Chromium: у Firefox нет CDP, к живому окну
+// подключиться нечем. Браузер здесь не закрывается — отключаемся, и всё.
+async function attachRun(port, jobPath) {
+  const job = JSON.parse(readFileSync(jobPath, 'utf8'));
+  const dir = path.resolve(path.dirname(jobPath));
+  const pw = loadPlaywright();
+  if (pw.error) return out({ ok: false, error: 'no_playwright', detail: pw.error.slice(0, 160) });
+
+  const report = { ok: true, engine: 'chromium', attached: 'http://127.0.0.1:' + port, actions: [] };
+  let browser = null;
+  const started = Date.now();
+  try {
+    browser = await pw.chromium.connectOverCDP('http://127.0.0.1:' + port);
+    const ctx = browser.contexts()[0] || await browser.newContext();
+    const page = ctx.pages()[0] || await ctx.newPage();
+    report.tab = (await page.title().catch(() => '')).slice(0, 120);
+    const pace = Math.max(0, Math.min(Number(job.pace ?? 2000), 15000));
+
+    for (const act of Array.isArray(job.actions) ? job.actions : []) {
+      const t0 = Date.now();
+      const step = { a: act.a };
+      try {
+        if (act.a === 'open') {
+          await page.goto(String(act.url), { waitUntil: act.wait || 'domcontentloaded', timeout: act.timeout || 45000 });
+          step.ok = true;
+          step.url = page.url().slice(0, 300);
+          step.title = (await page.title()).slice(0, 120);
+        } else if (act.a === 'shot') {
+          const file = path.resolve(dir, act.path || 'shot.png');
+          mkdirSync(path.dirname(file), { recursive: true });
+          const buf = await page.screenshot({ path: file, fullPage: Boolean(act.full) });
+          step.ok = true; step.file = file; step.bytes = buf.length; step.sha = sha(buf);
+        } else if (act.a === 'text') {
+          const file = path.resolve(dir, act.path || 'page.txt');
+          mkdirSync(path.dirname(file), { recursive: true });
+          const text = (await page.innerText('body').catch(() => '')).slice(0, Math.min(Number(act.max || 20000), 200000));
+          const buf = Buffer.from(text, 'utf8');
+          writeFileSync(file, buf);
+          step.ok = true; step.file = file; step.bytes = buf.length; step.sha = sha(buf);
+        } else if (act.a === 'wait') {
+          await sleep(Math.min(Number(act.ms || 1000), 60000));
+          step.ok = true;
+        } else {
+          throw new Error('в attach доступны open/shot/text/wait');
+        }
+      } catch (err) {
+        step.ok = false;
+        step.error = String(err.message || err).slice(0, 200);
+        report.ok = false;
+        report.error = report.error || step.error;
+      }
+      step.ms = Date.now() - t0;
+      report.actions.push(step);
+      if (step.ok === false && act.required !== false) break;
+      if (pace) await sleep(pace);
+    }
+  } catch (err) {
+    report.ok = false;
+    report.error = String(err.message || err).slice(0, 300);
+  } finally {
+    try { if (browser) await browser.close(); } catch { /* отключение, не закрытие */ }
+  }
+
+  report.ms = Date.now() - started;
+  out(report);
+  return report.ok ? 0 : 1;
+}
+
 const arg = process.argv[2];
 if (!arg || arg === '--help' || arg === '-h') {
-  out({ ok: false, error: 'usage', detail: 'node agent.mjs --self | --profiles | --login <name> | --open <name> <url> | job.json' });
+  out({ ok: false, error: 'usage', detail: 'node agent.mjs --self | --profiles | --login <name> | --open <name> <url> | --attach <port> job.json | job.json' });
 } else if (arg === '--self') {
   await selfCheck();
 } else if (arg === '--profiles') {
@@ -392,6 +465,8 @@ if (!arg || arg === '--help' || arg === '-h') {
   await login(process.argv[3] || '');
 } else if (arg === '--open') {
   await openWindow(process.argv[3] || '', process.argv[4] || '');
+} else if (arg === '--attach') {
+  process.exitCode = await attachRun(Number(process.argv[3] || 9222), process.argv[4] || '');
 } else {
   process.exitCode = await run(arg);
 }
