@@ -38,7 +38,7 @@ Push-Location $browserDir
 try {
     Invoke-Quiet 'npm install playwright --no-audit --no-fund --loglevel error' 'npm install'
     if (-not $NoBrowser) {
-        Invoke-Quiet 'npx --yes playwright install chromium' 'playwright install'
+        Invoke-Quiet 'npx --yes playwright install chromium firefox' 'playwright install'
     }
 } finally {
     Pop-Location
