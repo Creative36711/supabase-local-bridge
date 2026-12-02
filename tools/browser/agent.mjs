@@ -4,6 +4,7 @@
 //   node agent.mjs --self              что здесь есть (node, playwright, браузер)
 //   node agent.mjs --profiles          какие профили уже заведены
 //   node agent.mjs --login acc2        открыть профиль, дать человеку войти, закрыть
+//   node agent.mjs --open acc2 <url>   открыть окно и оставить его человеку
 //   RELAY_BROWSER_ENGINE=firefox ...   какой движок: chromium (по умолчанию) или firefox
 //   node agent.mjs job.json            выполнить заказ из файла
 //                                      (пути действий — от каталога заказа)
@@ -148,6 +149,7 @@ function lock(dir) {
 }
 
 const GLOBAL_LOCK = path.join(HOME, 'browsers.json');
+const SESSION_FILE = path.join(HOME, 'session.json');
 
 function maxBrowsers() {
   const n = Number(process.env.RELAY_BROWSER_MAX || 1);
@@ -334,15 +336,62 @@ async function login(name) {
   out({ ok: closedBy !== 'error', engine, profile: dir, closed: closedBy, ms: Date.now() - started });
 }
 
+// Окно, которое остаётся человеку. Процесс держит браузер, пока окно не закроют;
+// сам факт запуска пишется в session.json, чтобы шаг моста вернул ответ сразу,
+// а не висел, пока человек работает.
+async function openWindow(name, url) {
+  const dir = profileDir(name);
+  let engine;
+  try { engine = engineOf(process.env.RELAY_BROWSER_ENGINE); bindEngine(dir, engine); }
+  catch (err) { return out({ ok: false, error: 'engine', detail: String(err.message || err) }); }
+  const lockFile = lock(dir);
+  if (!lockFile) return out({ ok: false, error: 'busy', detail: 'профиль занят' });
+
+  const pw = loadPlaywright();
+  if (pw.error) { rmSync(lockFile, { force: true }); return out({ ok: false, error: 'no_playwright', detail: pw.error.slice(0, 160) }); }
+
+  const started = new Date().toISOString();
+  let ctx = null;
+  try {
+    ctx = await pw[engine].launchPersistentContext(dir, launchOptions(engine, null));
+    const page = ctx.pages()[0] || await ctx.newPage();
+    const note = { ok: true, engine, profile: dir, pid: process.pid, started, url: url || 'about:blank' };
+    if (url) {
+      try {
+        await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        note.url = page.url();
+        note.title = (await page.title()).slice(0, 120);
+        note.challenge = looksChallenged(note.title, (await page.content()).slice(0, 4000));
+      } catch (err) {
+        note.url = page.url();
+        note.loadError = String(err.message || err).slice(0, 160);
+      }
+    }
+    writeFileSync(SESSION_FILE, JSON.stringify(note));
+    mkdirSync(HOME, { recursive: true });
+    out(note);
+    log('окно ваше: закройте его сами, процесс завершится вместе с ним');
+    await new Promise((r) => ctx.on('close', r));
+  } catch (err) {
+    out({ ok: false, error: 'open', detail: String(err.message || err).slice(0, 200) });
+  } finally {
+    try { if (ctx) await ctx.close(); } catch { /* закрыт человеком */ }
+    rmSync(lockFile, { force: true });
+    try { rmSync(SESSION_FILE, { force: true }); } catch { /* уже нет */ }
+  }
+}
+
 const arg = process.argv[2];
 if (!arg || arg === '--help' || arg === '-h') {
-  out({ ok: false, error: 'usage', detail: 'node agent.mjs --self | --profiles | --login <name> | job.json' });
+  out({ ok: false, error: 'usage', detail: 'node agent.mjs --self | --profiles | --login <name> | --open <name> <url> | job.json' });
 } else if (arg === '--self') {
   await selfCheck();
 } else if (arg === '--profiles') {
   listProfiles();
 } else if (arg === '--login') {
   await login(process.argv[3] || '');
+} else if (arg === '--open') {
+  await openWindow(process.argv[3] || '', process.argv[4] || '');
 } else {
   process.exitCode = await run(arg);
 }
