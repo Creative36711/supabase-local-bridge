@@ -202,7 +202,7 @@ function Check-Steps {
     }
     # маркеры только латиницей: вывод дочернего процесса читается в консольной
     # кодировке, и кириллица в сравнении давала бы ложные провалы
-    foreach ($marker in @('host=', '42', 'exec-ok', 'pong', 'echo: ', 'exec-from-json', 'native-stderr-ok')) {
+    foreach ($marker in @('host=', '42', 'exec-ok', 'pong', 'echo: ', 'exec-from-json', 'native-stderr-ok', 'multi-stderr-ok')) {
         if ($r.text -match [regex]::Escape($marker)) { Pass ('вывод содержит "' + $marker + '"') }
         else { Fail ('в выводе нет "' + $marker + '"') }
     }

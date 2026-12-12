@@ -483,7 +483,7 @@ function Invoke-PsStep {
                 # stderr нативной команды (git, cmd...) при 2>&1 PowerShell 5.1
                 # превращает в ErrorRecord с FQID NativeCommandError — это вывод,
                 # а не сбой шага: git push пишет прогресс в stderr при exit 0.
-                if ([string]$item.FullyQualifiedErrorId -eq 'NativeCommandError') { continue }
+                if ([string]$item.FullyQualifiedErrorId -like 'NativeCommandError*') { continue }
                 $failed = $true
             }
         }
