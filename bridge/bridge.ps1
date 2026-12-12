@@ -472,11 +472,26 @@ function Invoke-PsStep {
     $ErrorActionPreference = 'Continue'
     $out = $null
     $failed = $false
+    # Сбрасываем $LASTEXITCODE: код предыдущей нативной команды самого моста
+    # не должен уронить шаг, в котором нативных команд не было вовсе.
+    $global:LASTEXITCODE = 0
     try {
         $block = [ScriptBlock]::Create($code)
         $out = & $block 2>&1
         foreach ($item in @($out)) {
-            if ($item -is [Management.Automation.ErrorRecord]) { $failed = $true }
+            if ($item -is [Management.Automation.ErrorRecord]) {
+                # stderr нативной команды (git, cmd...) при 2>&1 PowerShell 5.1
+                # превращает в ErrorRecord с FQID NativeCommandError — это вывод,
+                # а не сбой шага: git push пишет прогресс в stderr при exit 0.
+                if ([string]$item.FullyQualifiedErrorId -eq 'NativeCommandError') { continue }
+                $failed = $true
+            }
+        }
+        # Ненулевой код последней нативной команды — тоже ошибка шага.
+        # Промежуточные коды проверяй в самом коде шага ($LASTEXITCODE).
+        if (-not $failed -and $LASTEXITCODE -ne 0) {
+            $failed = $true
+            $out = @($out) + @('[код возврата последней нативной команды: ' + $LASTEXITCODE + ']')
         }
     } catch {
         $failed = $true

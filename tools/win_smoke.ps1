@@ -32,6 +32,7 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $script:BridgePath = Join-Path $RepoRoot 'bridge\bridge.ps1'
 $script:SmokeOk = Join-Path $RepoRoot 'tests\smoke.json'
 $script:SmokeBad = Join-Path $RepoRoot 'tests\smoke-fail.json'
+$script:SmokeBadNative = Join-Path $RepoRoot 'tests\smoke-fail-native.json'
 $script:TmpRoot = Join-Path $RepoRoot 'tests\tmp'
 
 $script:Passed = 0
@@ -201,7 +202,7 @@ function Check-Steps {
     }
     # маркеры только латиницей: вывод дочернего процесса читается в консольной
     # кодировке, и кириллица в сравнении давала бы ложные провалы
-    foreach ($marker in @('host=', '42', 'exec-ok', 'pong', 'echo: ', 'exec-from-json')) {
+    foreach ($marker in @('host=', '42', 'exec-ok', 'pong', 'echo: ', 'exec-from-json', 'native-stderr-ok')) {
         if ($r.text -match [regex]::Escape($marker)) { Pass ('вывод содержит "' + $marker + '"') }
         else { Fail ('в выводе нет "' + $marker + '"') }
     }
@@ -241,6 +242,15 @@ function Check-Failure {
     else { Fail 'текста ошибки нет в выводе' }
     if ($r.text -notmatch 'marker-third-must-not-run') { Pass 'шаг после ошибки не выполнялся' }
     else { Fail 'мост продолжил работу после ошибки шага' }
+
+    Section 'ненулевой код нативной команды останавливает задачу'
+    $r = Invoke-BridgeCli @('task', '-TaskFile', $script:SmokeBadNative)
+    if ($r.code -ne 0) { Pass ('провальная задача (native) вернула код ' + $r.code) }
+    else { Fail 'провальная задача (native) вернула 0' }
+    if ($r.text -match 'marker-native-fail-start') { Pass 'шаг с native-ошибкой начался' }
+    else { Fail 'вывода marker-native-fail-start нет' }
+    if ($r.text -notmatch 'marker-third-native-must-not-run') { Pass 'шаг после native-ошибки не выполнялся' }
+    else { Fail 'мост продолжил работу после native-ошибки' }
 }
 
 function Check-Cli {

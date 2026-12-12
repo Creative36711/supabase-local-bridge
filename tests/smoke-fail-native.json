@@ -1,0 +1,19 @@
+{
+  "_note": "Регрессия правила $LASTEXITCODE: нативная команда с ненулевым кодом валит шаг, третий шаг не выполняется никогда. Маркеры латиницей — см. smoke-fail.json.",
+  "kind": "smoke-fail-native",
+  "title": "ненулевой код нативной команды — ошибка шага",
+  "steps": [
+    {
+      "action": "ps",
+      "code": "'marker-first-native-ran'"
+    },
+    {
+      "action": "ps",
+      "code": "'marker-native-fail-start'; cmd.exe /c exit 7"
+    },
+    {
+      "action": "ps",
+      "code": "'marker-third-native-must-not-run'"
+    }
+  ]
+}

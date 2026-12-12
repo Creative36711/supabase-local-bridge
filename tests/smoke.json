@@ -59,6 +59,11 @@
     {
       "action": "echo_run",
       "text": "exec-from-json"
+    },
+    {
+      "_note": "Регрессия фикса: stderr нативной команды при exit 0 — вывод, а не ошибка (случай git push).",
+      "action": "ps",
+      "code": "cmd.exe /c \"echo native-stderr-ok 1>&2\""
     }
   ]
 }
