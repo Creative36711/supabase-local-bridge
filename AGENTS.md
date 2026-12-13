@@ -46,3 +46,8 @@ SQL выполняй через подключённый Supabase в указа�
 
 Формат шагов: `docs/usage.md`. Несколько ПК и SQL-примеры: `docs/computers.md`.
 Безопасность: `docs/security.md`.
+
+В шагах `python` выводите обычный текст UTF-8. Для `exec` с известной
+не-UTF-8 кодировкой задавайте `outputEncoding` или отдельно `stdoutEncoding`
+и `stderrEncoding` (см. `docs/usage.md`). Это настройки потоков, не файлов.
+На старых версиях моста поля могут игнорироваться.
