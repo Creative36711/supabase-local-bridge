@@ -33,6 +33,7 @@ $script:BridgePath = Join-Path $RepoRoot 'bridge\bridge.ps1'
 $script:SmokeOk = Join-Path $RepoRoot 'tests\smoke.json'
 $script:SmokeBad = Join-Path $RepoRoot 'tests\smoke-fail.json'
 $script:SmokeBadNative = Join-Path $RepoRoot 'tests\smoke-fail-native.json'
+$script:SmokeIsolation = Join-Path $RepoRoot 'tests\smoke-isolation.json'
 $script:TmpRoot = Join-Path $RepoRoot 'tests\tmp'
 
 $script:Passed = 0
@@ -72,7 +73,7 @@ function Section($Text) {
 
 function Check-Syntax {
     Section 'разбор настоящим парсером PowerShell'
-    $files = @($script:BridgePath)
+    $files = @(Get-ChildItem (Join-Path $RepoRoot 'bridge') -Filter '*.ps1' | ForEach-Object { $_.FullName })
     $plugins = Join-Path $RepoRoot 'plugins'
     if (Test-Path $plugins) {
         $files += @(Get-ChildItem $plugins -Recurse -Filter '*.ps1' -ErrorAction SilentlyContinue |
@@ -251,6 +252,13 @@ function Check-Failure {
     else { Fail 'вывода marker-native-fail-start нет' }
     if ($r.text -notmatch 'marker-third-native-must-not-run') { Pass 'шаг после native-ошибки не выполнялся' }
     else { Fail 'мост продолжил работу после native-ошибки' }
+
+    Section 'exit внутри ps не завершает процесс моста'
+    $r = Invoke-BridgeCli @('task', '-TaskFile', $script:SmokeIsolation)
+    if ($r.code -ne 0) { Pass ('exit 37 вернул задаче ошибку (код ' + $r.code + ')') }
+    else { Fail 'exit 37 должен был вернуть ошибку шага' }
+    if ($r.text -match 'marker-after-ps-exit') { Pass 'мост жив и выполнил следующий шаг после exit' }
+    else { Fail 'exit внутри ps завершил весь процесс моста или оборвал задачу' }
 }
 
 function Check-Cli {
