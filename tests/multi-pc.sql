@@ -1,0 +1,70 @@
+-- Run against an isolated test database after db/channel.sql or db/multi-pc.sql.
+-- Assertions roll back all fixture hosts, credentials and tasks.
+begin;
+do $$
+declare
+    a text := '__relay_test_pc_a';
+    b text := '__relay_test_pc_b';
+    ta text := repeat('a', 64);
+    tb text := repeat('b', 64);
+    job relay_tasks;
+    other relay_tasks;
+    reply jsonb;
+begin
+    assert not has_table_privilege('anon','relay_computers','select');
+    assert not has_function_privilege('anon','relay_dispatch(jsonb,text,text,text)','execute');
+    assert not has_function_privilege('authenticated','relay_dispatch(jsonb,text,text,text)','execute');
+    assert not has_function_privilege('anon','relay_authorize(text,text)','execute');
+    assert has_function_privilege('anon','relay_register(text,text,text,text,jsonb)','execute');
+    assert (relay_register(a, ta)->>'ok')::boolean;
+    assert (relay_register(b, tb)->>'ok')::boolean;
+    assert (relay_register(a, ta)->>'ok')::boolean, 'registration must be idempotent';
+    assert not (relay_register(a, tb)->>'ok')::boolean, 'token takeover';
+    assert relay_hello(ta, a);
+    assert not relay_authorize(ta, a), 'pending host authorized';
+    assert (select state = 'pending' and connected and not available from relay_computers where hostname = a);
+    assert not exists(select 1 from relay_claim(ta, a)), 'pending host claimed work';
+end;
+$$;
+do $$
+declare
+    a text := '__relay_test_pc_a'; b text := '__relay_test_pc_b';
+    ta text := repeat('a',64); tb text := repeat('b',64);
+    job relay_tasks; second_job relay_tasks; reply jsonb;
+begin
+    assert relay_blob_get(ta,a,'anything')->>'reason' = 'unauthorized', 'pending host read blobs';
+    assert not relay_upload_put(ta,a,null,'test',''), 'pending upload';
+    update relay_hosts set approved = true where hostname in (a,b);
+    assert relay_hello(tb,b);
+    assert relay_authorize(ta,a);
+    job := relay_dispatch('[{"action":"ps","code":"hostname"}]', a, 'targeted test');
+    assert job.target_host = a;
+    assert not exists(select 1 from relay_claim(tb,b)), 'wrong host took targeted task';
+    select * into second_job from relay_claim(ta,a);
+    assert second_job.id = job.id;
+    assert (select state = 'busy' from relay_computers where hostname = a);
+    second_job := relay_dispatch('[{"action":"ps","code":"hostname"}]');
+    assert second_job.target_host = b, 'dispatch must prefer idle host';
+    assert relay_report(ta,a,job.id,'ok','{}',null);
+    assert (select state = 'idle' from relay_computers where hostname = a);
+    update relay_hosts set last_seen = now() - interval '91 seconds' where hostname = b;
+    assert (select not available and state = 'offline' from relay_computers where hostname = b);
+    assert not exists(select 1 from relay_claim(tb,b));
+    begin
+        perform relay_dispatch('[{"action":"ps"}]',b);
+        raise exception 'dispatched to offline host';
+    exception when sqlstate 'P0001' then
+        if sqlerrm not like 'no available computer%' then raise; end if;
+    end;
+    assert relay_bye(ta,a);
+    assert (select not available from relay_computers where hostname = a);
+    assert not relay_hello(tb,a), 'wrong token accepted';
+    delete from relay_host_tokens where hostname = a;
+    assert not (relay_register(a,ta)->>'ok')::boolean, 'revoked token recreated';
+    insert into relay_enroll_codes(code_sha,expires_at)
+    values(encode(digest('multi-pc-test-code','sha256'),'hex'),now()+interval '1 day');
+    reply := relay_enroll('multi-pc-test-code',b,ta);
+    assert reply->>'reason' = 'host_exists', 'legacy enroll overwrote existing token';
+end;
+$$;
+rollback;

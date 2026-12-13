@@ -21,7 +21,9 @@ jobs:
         run: pip install tree_sitter tree_sitter_powershell
 
       - name: repo checks
-        run: python tools/check.py
+        run: |
+          python tools/check.py
+          python -m unittest discover -s tests -p 'test_*.py'
 
   # Настоящая Windows. Песочница разработки на Linux не умеет PowerShell, поэтому
   # всё поведенческое проверяется здесь: разбор парсером 5.1, скрытые файлы,
@@ -54,3 +56,40 @@ jobs:
             echo "Details are in the check-run annotations for this job (Summary tab -> Annotations)."
             echo "Reproduce locally: powershell -File tools/win_smoke.ps1"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  database:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      PGDATABASE: postgres
+    steps:
+      - uses: actions/checkout@v4
+      - name: Supabase-like roles and default function grants
+        run: |
+          psql -v ON_ERROR_STOP=1 <<'SQL'
+          create role anon;
+          create role authenticated;
+          create role service_role bypassrls;
+          alter default privileges in schema public grant execute on functions to anon, authenticated;
+          SQL
+      - name: Fresh schema and multi-PC isolation tests
+        run: |
+          psql -v ON_ERROR_STOP=1 -f db/channel.sql
+          psql -v ON_ERROR_STOP=1 -f tests/multi-pc.sql
+      - name: Repeatable upgrade
+        run: |
+          psql -v ON_ERROR_STOP=1 -f db/multi-pc.sql
+          psql -v ON_ERROR_STOP=1 -f db/multi-pc.sql
+          psql -v ON_ERROR_STOP=1 -f tests/multi-pc.sql

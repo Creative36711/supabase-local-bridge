@@ -14,11 +14,10 @@
 --     попадает только sha256.
 --   * Задачи создаёт песочница через коннектор Supabase (service role). Эта
 --     роль никогда не покидает песочницу и на ПК не попадает.
---   * Регистрация ПК — по одноразовому коду (relay_enroll_codes): код живёт
---     ограниченное время, гасится при первом использовании, и в used_by
---     записывается, кто его погасил. Код лежит в репозитории, потому что
---     первый запуск должен проходить без ввода с клавиатуры; после первого
---     запуска он мертв, и для переустановки выпускается новый.
+--   * Новые ПК автоматически создают pending-заявку через relay_register.
+--     До подтверждения владельцем через управляющий коннектор у них нет
+--     доступа к задачам/блобам. Общий секрет в репозитории не требуется.
+--     Legacy relay_enroll оставлен для старых клиентов с прежними кодами.
 --   * ПК не может взять задачу, если он не «в окне»: relay_claim требует
 --     свежий last_seen (МОСТ ОТКРЫТ). Закрыл окно → задачи не берутся.
 --   * Задача принадлежит тому ПК, который её взял: чужой отчёт и чужие шаги
@@ -44,6 +43,7 @@ create table if not exists relay_hosts (
     os            text,
     agent_version text,
     meta          jsonb not null default '{}'::jsonb,   -- что угодно, схема не растёт
+    approved      boolean not null default true,        -- старые ПК сохраняют доступ; новые register = false
     online        boolean not null default false,       -- окно моста открыто
     last_seen     timestamptz,
     enrolled_at   timestamptz not null default now(),
@@ -125,6 +125,7 @@ returns boolean
 language sql stable security definer set search_path = public, extensions as $$
     select exists (
         select 1 from relay_host_tokens t
+          join relay_hosts h on h.hostname = t.hostname and h.approved
          where t.hostname = p_host
            and t.token_sha = encode(digest(p_token, 'sha256'), 'hex')
     );
@@ -132,8 +133,8 @@ $$;
 
 -- ------------------------------------------------------------- регистрация ---
 -- Возвращает jsonb: {ok: true} либо {ok: false, reason: '...'}.
--- Повторный вызов с тем же кодом и тем же host разрешён (переустановка/повторный
--- setup.bat на том же ПК): токен при этом перезаписывается.
+-- Legacy API: повторный вызов для известного host требует его действующий
+-- токен. Публичный код сам по себе не даёт перезаписать токен существующего ПК.
 create or replace function relay_enroll(
     p_code    text,
     p_host    text,
@@ -172,6 +173,12 @@ begin
         return jsonb_build_object('ok', false, 'reason', 'code_expired');
     end if;
 
+    -- Публичный код не позволяет перезаписать токен уже известной машины.
+    if exists (select 1 from relay_hosts where hostname = h)
+       and not relay_authorize(p_token, h) then
+        return jsonb_build_object('ok', false, 'reason', 'host_exists');
+    end if;
+
     update relay_enroll_codes
        set used_at = coalesce(used_at, now()), used_by = h
      where code_sha = c.code_sha;
@@ -204,7 +211,10 @@ create or replace function relay_hello(
 ) returns boolean
 language plpgsql security definer set search_path = public, extensions as $$
 begin
-    if not relay_authorize(p_token, p_host) then return false; end if;
+    if not exists (select 1 from relay_host_tokens where hostname = p_host
+                    and token_sha = encode(digest(p_token, 'sha256'), 'hex')) then
+        return false;
+    end if;
 
     update relay_hosts set
         online = true,
@@ -231,7 +241,10 @@ create or replace function relay_bye(p_token text, p_host text)
 returns boolean
 language plpgsql security definer set search_path = public, extensions as $$
 begin
-    if not relay_authorize(p_token, p_host) then return false; end if;
+    if not exists (select 1 from relay_host_tokens where hostname = p_host
+                    and token_sha = encode(digest(p_token, 'sha256'), 'hex')) then
+        return false;
+    end if;
     update relay_hosts set online = false, last_seen = now() where hostname = p_host;
     return true;
 end;
@@ -244,6 +257,12 @@ returns setof relay_tasks
 language plpgsql security definer set search_path = public, extensions as $$
 begin
     if not relay_authorize(p_token, p_host) then
+        -- Подтверждение нового ПК ожидается без ошибок и без перезапуска окна.
+        if exists (select 1 from relay_host_tokens t join relay_hosts h using (hostname)
+                    where t.hostname = p_host and not h.approved
+                      and t.token_sha = encode(digest(p_token, 'sha256'), 'hex')) then
+            return;
+        end if;
         raise exception 'unauthorized' using errcode = 'P0001';
     end if;
     if not exists (select 1 from relay_hosts
@@ -439,3 +458,101 @@ grant execute on function relay_upload_put(text, text, uuid, text, text) to anon
 -- 5) забрать файл, отданный шагом pull:
 --    select name, body from relay_uploads order by id desc limit 1;
 -- ============================================================================
+
+-- Несколько ПК и безопасная регистрация без ручных кодов
+-- Новые установки не используют общий секрет из публичного репозитория.
+-- Регистрация создаёт только изолированную заявку: approved=false.
+create or replace function relay_register(
+    p_host text, p_token text, p_os text default null,
+    p_version text default null, p_meta jsonb default '{}'::jsonb
+) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+    h text := nullif(trim(p_host), '');
+begin
+    if h is null or length(h) > 64 then
+        return jsonb_build_object('ok', false, 'reason', 'bad_host');
+    end if;
+    if p_token is null or length(p_token) < 32 or length(p_token) > 256 then
+        return jsonb_build_object('ok', false, 'reason', 'bad_token');
+    end if;
+    if jsonb_typeof(coalesce(p_meta, '{}'::jsonb)) <> 'object'
+       or octet_length(p_meta::text) > 16384 then
+        return jsonb_build_object('ok', false, 'reason', 'bad_meta');
+    end if;
+    insert into relay_hosts(hostname, os, agent_version, meta, approved)
+    values (h, p_os, p_version, coalesce(p_meta, '{}'::jsonb), false)
+    on conflict (hostname) do nothing;
+    -- Сериализация двух регистраций одного id. Чужой токен не заменяется.
+    perform 1 from relay_hosts where hostname = h for update;
+    if exists (select 1 from relay_host_tokens where hostname = h) then
+        if not exists (select 1 from relay_host_tokens where hostname = h
+                       and token_sha = encode(digest(p_token, 'sha256'), 'hex')) then
+            return jsonb_build_object('ok', false, 'reason', 'host_exists');
+        end if;
+    else
+        -- Существующий одобренный ПК без токена = отозванный, не новая заявка.
+        if (select approved from relay_hosts where hostname = h) then
+            return jsonb_build_object('ok', false, 'reason', 'revoked');
+        end if;
+        insert into relay_host_tokens(hostname, token_sha)
+        values (h, encode(digest(p_token, 'sha256'), 'hex'));
+    end if;
+    return jsonb_build_object('ok', true, 'host', h,
+        'approved', (select approved from relay_hosts where hostname = h));
+end;
+$$;
+revoke all on function relay_register(text,text,text,text,jsonb) from public, anon, authenticated;
+grant execute on function relay_register(text,text,text,text,jsonb) to anon;
+
+-- Только управляющая сторона видит список ПК. online сам по себе не индикатор:
+-- доступность всегда вычисляется с учётом свежести heartbeat.
+create or replace view relay_computers with (security_invoker = true) as
+select h.hostname,
+       coalesce(h.meta->>'machine_name', h.hostname) as machine_name,
+       h.approved,
+       h.online and h.last_seen > now() - interval '90 seconds' as connected,
+       h.approved and h.online and h.last_seen > now() - interval '90 seconds' as available,
+       case when not h.approved then 'pending'
+            when not h.online or h.last_seen is null or h.last_seen <= now() - interval '90 seconds' then 'offline'
+            when exists (select 1 from relay_tasks t where t.claimed_by = h.hostname and t.status = 'claimed') then 'busy'
+            else 'idle' end as state,
+       (select count(*) from relay_tasks t where t.claimed_by = h.hostname and t.status = 'claimed') as active_tasks,
+       (select count(*) from relay_tasks t where t.target_host = h.hostname and t.status = 'queued') as queued_tasks,
+       h.os, h.agent_version, h.last_seen, h.meta
+  from relay_hosts h;
+revoke all on relay_computers from public, anon, authenticated;
+grant select on relay_computers to service_role;
+
+-- Явный выбор агента имеет приоритет. Без него — наименее занятый доступный ПК.
+-- Сохраняем target_host: исчезновение ПК не переносит локальную работу на другой.
+create or replace function relay_dispatch(
+    p_steps jsonb, p_host text default null, p_title text default null,
+    p_created_by text default null
+) returns relay_tasks
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+    chosen text;
+    job relay_tasks;
+begin
+    if p_steps is null or jsonb_typeof(p_steps) <> 'array' then
+        raise exception 'steps must be a non-empty array';
+    end if;
+    if jsonb_array_length(p_steps) = 0 then
+        raise exception 'steps must be a non-empty array';
+    end if;
+    -- Короткая блокировка только выбора/постановки, не выполнения задачи.
+    perform pg_advisory_xact_lock(70952416);
+    select hostname into chosen from relay_computers
+     where available and (p_host is null or hostname = p_host)
+     order by active_tasks + queued_tasks, last_seen desc, hostname limit 1;
+    if chosen is null then
+        raise exception 'no available computer (requested: %)', coalesce(p_host, 'any');
+    end if;
+    insert into relay_tasks (target_host, title, steps, created_by)
+    values (chosen, p_title, p_steps, p_created_by) returning * into job;
+    return job;
+end;
+$$;
+revoke all on function relay_dispatch(jsonb,text,text,text) from public, anon, authenticated;
+grant execute on function relay_dispatch(jsonb,text,text,text) to service_role;
