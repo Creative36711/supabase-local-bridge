@@ -168,10 +168,13 @@ select status, error, result -> 'steps' from relay_tasks where id = '<id>';
 select name, body from relay_uploads order by id desc limit 5;
 ```
 
+Для обнаружения и выбора нескольких ПК см. [computers.md](computers.md).
+Новая установка должна быть подтверждена агентом.
+
 Проверить, открыто ли окно прямо сейчас:
 
 ```sql
-select hostname, online, last_seen from relay_hosts;
+select hostname, state, connected, available, last_seen from relay_computers;
 ```
 
 `online = false` или `last_seen` старше 90 секунд — задачи этому ПК не выдаются,

@@ -42,7 +42,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
 
-$script:RelayVersion = '0.1.0'
+$script:RelayVersion = '0.2.0'
 $script:HomeDir      = Join-Path $env:USERPROFILE 'relay'
 $script:LogDir       = Join-Path $script:HomeDir 'logs'
 $script:LogFile      = Join-Path $script:LogDir 'bridge.log'
@@ -69,8 +69,11 @@ $script:Stop     = $false
 $script:Mutex    = $null
 $script:Quiet    = [bool]$Quiet
 $script:CurrentTaskId = ''
+$script:RemoteExecution = $false
 $script:CancelKey = $null
 $script:PluginContext = $null
+
+. (Join-Path $PSScriptRoot 'hosts.ps1')
 
 # ---------------------------------------------------------------- console ----
 function Say {
@@ -266,26 +269,7 @@ function New-Hex {
 }
 
 function Send-Enroll {
-    <# Регистрация ПК по одноразовому коду. Код гасится первым же успешным
-       вызовом и привязан к имени ПК: повторный setup.bat на том же ПК
-       разрешён, чужой ПК по этому коду уже не зарегистрируется. #>
-    $ch = Get-Channel
-    if (-not $ch.enroll_code) { throw 'в config/channel.json нет enroll_code' }
-    $token = New-Hex 32
-    $answer = Invoke-Rpc -Fn 'relay_enroll' -Body @{
-        p_code    = $ch.enroll_code
-        p_host    = $script:HostId
-        p_token   = $token
-        p_os      = [string]$env:OS
-        p_version = $script:RelayVersion
-        p_meta    = @{ user = [string]$env:USERNAME; root = $script:RepoDir }
-    }
-    if (-not $answer.ok) {
-        throw ('код регистрации не принят: ' + $answer.reason)
-    }
-    Save-Token $token
-    Log ('enrolled as ' + $script:HostId) 'ok'
-    return $token
+    return (Register-Computer)
 }
 
 function Send-Hello {
@@ -297,7 +281,7 @@ function Send-Hello {
         p_host    = $script:HostId
         p_os      = 'Windows'
         p_version = $script:RelayVersion
-        p_meta    = @{ plugin_count = @($script:Plugins).Count }
+        p_meta    = Get-ComputerMeta
     }
     if (-not $ok) {
         if ($NoThrow) { return $false }
@@ -425,7 +409,15 @@ function Invoke-Child {
     $outTask = $p.StandardOutput.ReadToEndAsync()
     $errTask = $p.StandardError.ReadToEndAsync()
     $timedOut = $false
-    if (-not $p.WaitForExit([Math]::Max(1, $TimeoutSec) * 1000)) {
+    $lastPulse = Get-Date
+    while (-not $p.WaitForExit(1000)) {
+        if (((Get-Date) - $started).TotalSeconds -ge [Math]::Max(1, $TimeoutSec)) { break }
+        if ($script:RemoteExecution -and ((Get-Date) - $lastPulse).TotalSeconds -ge 25) {
+            try { Send-Hello | Out-Null } catch { Log ('heartbeat: ' + $_.Exception.Message) 'warn' }
+            $lastPulse = Get-Date
+        }
+    }
+    if (-not $p.HasExited) {
         $timedOut = $true
         try { $p.Kill() } catch { }
     }
@@ -928,6 +920,7 @@ function Invoke-Task {
     param($Task, [switch]$Local)
 
     $script:CurrentTaskId = [string]$Task.id
+    $script:RemoteExecution = -not $Local -and [bool]$script:CurrentTaskId
     $result = [ordered]@{
         host       = $script:HostId
         agent      = $script:RelayVersion
@@ -1080,6 +1073,7 @@ function Mode-Setup {
         if (-not (Repair-HomeAcl)) { return 1 }
     }
 
+    Initialize-ComputerIdentity
     Head '1/4 окружение'
     Ok ('PowerShell ' + $PSVersionTable.PSVersion)
     if (Test-Elevated) {
@@ -1116,10 +1110,10 @@ function Mode-Setup {
     if (-not $ready) {
         try {
             $null = Send-Enroll
-            if (Send-Hello -NoThrow) { Ok 'ПК зарегистрирован, токен сохранён локально'; $ready = $true }
+            if (Send-Hello -NoThrow) { Ok 'ПК виден агенту, токен сохранён локально'; $ready = $true }
         } catch {
             Err ('регистрация не прошла: ' + $_.Exception.Message)
-            Dim 'для повторной регистрации нужен новый код (его выдаёт владелец проекта)'
+            Dim 'проверь интернет; если доступ отозван, его восстанавливает владелец канала'
             return 1
         }
     }
@@ -1206,6 +1200,10 @@ function Mode-Run {
         }
 
         Send-Hello | Out-Null
+        if ([IO.File]::Exists((Join-Path $script:HomeDir 'host.id'))) {
+            $registration = Register-Computer
+            if (-not $registration.approved) { Warn 'Новый ПК: агент видит заявку и должен подтвердить её перед первой задачей.' }
+        }
         Set-Session -Open $true
         try { $host.UI.RawUI.WindowTitle = 'relay — сессия открыта' } catch { }
 
@@ -1535,6 +1533,7 @@ $script:RelayApi = @{
 
 # ------------------------------------------------------------------- main ----
 try {
+    if ($Mode -ne 'setup') { Initialize-ComputerIdentity }
     switch ($Mode) {
         'setup'    { exit (Mode-Setup) }
         'run'      { exit (Mode-Run) }

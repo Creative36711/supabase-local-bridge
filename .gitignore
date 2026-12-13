@@ -6,3 +6,5 @@ __pycache__/
 .venv/
 _relay-backup/
 tests/tmp/
+.cache/
+node_modules/

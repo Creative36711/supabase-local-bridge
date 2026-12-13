@@ -29,15 +29,35 @@ start.bat
 Ничего не прописывается в автозагрузку, служб и сторожевых задач нет. Мост —
 это окно: открыто окно — есть канал, закрыто — нет.
 
+## Несколько ПК
+
+На каждом компьютере достаточно запустить `start.bat` из своей копии репозитория.
+Агент видит свежий список машин, их занятость, пути, плагины и доступные инструменты.
+Новую установку он один раз подтверждает (при необходимости сверяет с вами id из
+окна); настройки и коды на ПК вводить не нужно. Уже зарегистрированные ПК сохраняют
+доступ. Профиль `%USERPROFILE%\relay` между машинами копировать нельзя.
+
+Агент может выбрать конкретный ПК или поручить независимую задачу наименее занятому.
+Связанная работа остаётся на выбранной машине: локальные файлы не синхронизируются
+автоматически. Отключённые ПК исключаются по свежести сигнала, а не по старому online.
+
+Инструкции и SQL — [`docs/computers.md`](docs/computers.md), правила для агента —
+[`AGENTS.md`](AGENTS.md). Для существующей БД применяется `db/multi-pc.sql`, для новой —
+`db/channel.sql`.
+
 ## Как это выглядит у ассистента
 
 ```sql
--- поставить задачу (из песочницы, через коннектор Supabase)
-insert into relay_tasks (kind, title, steps) values
-  ('probe', 'что за машина', '[{"action":"ps","code":"$env:COMPUTERNAME; $PSVersionTable.PSVersion"}]');
+-- увидеть доступные ПК (из песочницы, через коннектор Supabase)
+select hostname, state, available, meta from relay_computers;
+
+-- поставить задачу на выбранный ПК (подставить hostname из списка)
+select id, target_host from relay_dispatch(
+  p_steps := '[{"action":"ps","code":"$env:COMPUTERNAME; $PSVersionTable.PSVersion"}]'::jsonb,
+  p_host := '<hostname>', p_title := 'что за машина');
 
 -- забрать результат
-select status, result, error from relay_tasks order by created_at desc limit 1;
+select status, result, error from relay_tasks where id = '<id>';
 select action, status, ms, left(output, 400) from relay_steps
  where task_id = '<id>' order by id;
 ```

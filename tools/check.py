@@ -128,6 +128,8 @@ def check_js() -> list[str]:
         return []
     out = []
     for path in sorted(ROOT.rglob('*.mjs')):
+        if {'.venv', '.cache', 'node_modules', '.git'}.intersection(path.relative_to(ROOT).parts):
+            continue
         rel = str(path.relative_to(ROOT))
         res = subprocess.run([node, '--check', str(path)], capture_output=True, text=True)
         if res.returncode != 0:
@@ -187,7 +189,7 @@ def main(argv: list[str]) -> int:
     with_syntax = '--no-syntax' not in argv
     problems: list[str] = []
 
-    ps1 = sorted(ROOT.rglob('*.ps1'))
+    ps1 = sorted(p for p in ROOT.rglob('*.ps1') if not {'.venv', '.cache', 'node_modules', '.git'}.intersection(p.relative_to(ROOT).parts))
     for path in ps1:
         rel = str(path.relative_to(ROOT))
         issues = check_encoding(path, want_bom=True)

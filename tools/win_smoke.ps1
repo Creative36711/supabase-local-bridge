@@ -121,6 +121,37 @@ function Get-BridgeFunctionAst {
     return @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))
 }
 
+function Check-Computers {
+    Section 'идентичность нескольких ПК (без сети)'
+    $originalName = $script:HostId
+    try {
+        Initialize-ComputerIdentity
+        $firstId = $script:HostId
+        if ($firstId.Length -le 64 -and $firstId -ne $originalName) { Pass 'новая установка: уникальный id' }
+        else { Fail 'новая установка: id не создан' }
+        $script:HostId = $originalName
+        Initialize-ComputerIdentity
+        if ($script:HostId -eq $firstId) { Pass 'id сохраняется при перезапуске' } else { Fail 'id изменился' }
+        Remove-Item (Join-Path $script:HomeDir 'host.id') -Force
+        $script:HostId = $originalName
+        Initialize-ComputerIdentity
+        if ($script:HostId -ne $firstId) { Pass 'одинаковые имена Windows не конфликтуют' } else { Fail 'коллизия id' }
+        Remove-Item (Join-Path $script:HomeDir 'host.id') -Force
+        Save-Token ('a' * 64)
+        $script:HostId = $originalName
+        Initialize-ComputerIdentity
+        if ($script:HostId -eq $originalName) { Pass 'старый токен сохраняет прежний host id' } else { Fail 'сломана совместимость' }
+        $inventory = Get-ComputerMeta
+        if ($inventory.actions -contains 'ps' -and $inventory.root -eq $script:RepoDir) { Pass 'инвентаризация возможностей' }
+        else { Fail 'неполная инвентаризация' }
+    } catch { Fail ('computers: ' + $_.Exception.Message) }
+    finally {
+        $script:HostId = $originalName
+        $script:Token = ''
+        if (Test-Path $script:TokenFile) { Remove-Item $script:TokenFile -Force }
+    }
+}
+
 function Check-CoreFunctions {
     try {
         $r = Reply 'ok' 'готово' @{ extra = 1 }
@@ -329,6 +360,8 @@ try {
             try { . ([scriptblock]::Create($def.Extent.Text)) }
             catch { Fail ('не загрузилась функция {0}: {1}' -f $def.Name, $_.Exception.Message) }
         }
+        . (Join-Path $RepoRoot 'bridge/hosts.ps1')
+        Check-Computers
         Check-CoreFunctions
     }
 

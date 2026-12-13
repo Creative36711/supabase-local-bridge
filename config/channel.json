@@ -1,7 +1,6 @@
 {
-  "_note": "Публичная часть канала. Коммитить безопасно: ключ publishable, он не читает ни одной таблицы и даёт только execute на relay_* функции. Права даёт токен ПК, который генерируется на этом компьютере и в базу попадает только как sha256. enroll_code — одноразовый код регистрации: гасится первым успешным запуском и привязывается к имени ПК.",
+  "_note": "Публичный publishable-ключ не читает таблицы. Новые ПК регистрируются автоматически через relay_register в состоянии pending; первый доступ подтверждает агент через Supabase. Токен и уникальный host.id хранятся только в %USERPROFILE%\\relay, вне git.",
   "url": "https://exkecvzxmlqkerrgngfp.supabase.co",
   "key": "sb_publishable_Ln01zpnYOKH_TMz9sbMbHQ_hIde9BbJ",
-  "enroll_code": "434bb9c6a0d18a5bd9a6619fff6e3885",
   "project": "relay-bridge (exkecvzxmlqkerrgngfp, eu-central-1)"
 }
