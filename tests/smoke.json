@@ -69,6 +69,32 @@
       "_note": "Регрессия фикса 2: PS5.1 даёт последующим строкам stderr FQID NativeCommandErrorMessage — многострочный stderr при exit 0 тоже вывод (случай git add с CRLF-предупреждениями).",
       "action": "ps",
       "code": "cmd.exe /c \"echo warn1 1>&2 & echo warn2 1>&2 & echo multi-stderr-ok\""
+    },
+    {
+      "action": "exec",
+      "file": "git",
+      "repo": ".",
+      "args": [
+        "--version"
+      ],
+      "timeout": 30
+    },
+    {
+      "action": "exec",
+      "file": "cmd.exe",
+      "args": [
+        "/c",
+        "start",
+        "/b",
+        "cmd.exe",
+        "/c",
+        "ping -n 20 127.0.0.1 > nul"
+      ],
+      "timeout": 30
+    },
+    {
+      "action": "ps",
+      "code": "'child-check-ok'"
     }
   ]
 }

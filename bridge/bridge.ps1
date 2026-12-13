@@ -541,10 +541,14 @@ function Invoke-ExecStep {
             else { $file = Join-Path $dir $file }
         }
     }
+    # repo — корень git-репозитория: без него каждый шаг начинался с `-C <путь>`
+    # и кавычки приходилось экранировать в JSON руками
+    $stepArgs = @($Step.args)
+    if ($Step.repo) { $stepArgs = @('-C', [string]$Step.repo) + $stepArgs }
     $argLine = ''
-    if ($Step.args) {
+    if ($stepArgs.Count -gt 0) {
         $pieces = @()
-        foreach ($a in @($Step.args)) { $pieces += (Quote-Arg ([string]$a)) }
+        foreach ($a in $stepArgs) { $pieces += (Quote-Arg ([string]$a)) }
         $argLine = ($pieces -join ' ')
     }
     $timeout = 120
@@ -913,6 +917,25 @@ function Invoke-Step {
     }
 }
 
+function Stop-TaskChildren {
+    <# Погасить процессы, оставшиеся от шагов: иначе шаг с bat/exe (play.bat)
+       держит задачу в claimed, пока ребёнок жив. Предков своего PID не трогаем:
+       2026-12-13 `taskkill /IM cmd.exe` из шага теста убил агент. #>
+    try {
+        $anc = @{}; $w = $PID
+        while ($w) {
+            $anc[[int]$w] = $true
+            $pp = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $w) -ErrorAction Stop
+            if (-not $pp) { break }
+            $w = [int]$pp.ParentProcessId
+        }
+        $k = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+               Where-Object { $_.ParentProcessId -eq $PID -and -not $anc.ContainsKey([int]$_.ProcessId) })
+        foreach ($p in $k) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+        return $k.Count
+    } catch { return 0 }
+}
+
 function Invoke-Task {
     <# Выполнить задачу целиком. По умолчанию останавливаемся на первой ошибке:
        следующий шаг обычно зависит от предыдущего. Продолжать — если в задаче
@@ -973,6 +996,8 @@ function Invoke-Task {
             if (-not $continueOnError) { break }
         }
     }
+    if (-not $Local) { $n = Stop-TaskChildren
+        if ($n) { $result.steps += [ordered]@{ action = 'cleanup'; status = 'ok'; output = "погашено: $n"; ms = 0 } } }
     $result.finished = (Get-Date).ToUniversalTime().ToString('o')
     return $result
 }
