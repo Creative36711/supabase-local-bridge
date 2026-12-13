@@ -201,6 +201,33 @@ function Check-CoreFunctions {
         if ($run.code -eq 0 -and $run.out -match 'hello') { Pass 'Invoke-Child: код возврата и вывод' }
         else { Fail ('Invoke-Child: code={0} out="{1}"' -f $run.code, $run.out) }
     } catch { Fail ('Invoke-Child: ' + $_.Exception.Message) }
+    try {
+        $before = $env:PYTHONIOENCODING
+        try {
+            $env:PYTHONIOENCODING = 'cp1251'
+            $r = Invoke-PythonStep @{ code = 'import sys; print("Привет 🌍"); print("Ошибка", file=sys.stderr); sys.exit(7)' }
+            if ($env:PYTHONIOENCODING -ne 'cp1251') { throw 'parent environment changed' }
+        } finally { $env:PYTHONIOENCODING = $before }
+        if ($r.status -ne 'error' -or $r.output -cne "Привет 🌍`n[stderr]`nОшибка`n[код возврата: 7]") { throw $r.output }
+        $step = @{ file = 'python'; args = @('-c', 'import sys; sys.stdout.buffer.write(bytes.fromhex("cff0e8e2e5f2")); sys.stderr.buffer.write(bytes.fromhex("d09ed188d0b8d0b1d0bad0b0"))'); outputEncoding = 1251; stderrEncoding = 'utf-8' }
+        $r = Invoke-ExecStep $step
+        if ($r.status -ne 'ok' -or $r.output -cne "Привет`n[stderr]`nОшибка") { throw $r.output }
+        $step.Remove('outputEncoding')
+        $step.Remove('stderrEncoding')
+        $step.stdoutEncoding = 'windows-1251'
+        $r = Invoke-ExecStep $step
+        if ($r.status -ne 'ok' -or $r.output -cne "Привет`n[stderr]`nОшибка") { throw $r.output }
+        $r = Invoke-ExecStep @{ file = 'missing-program.exe'; outputEncoding = 'bad-encoding' }
+        if ($r.status -ne 'error' -or $r.output -notmatch 'Invalid outputEncoding') { throw $r.output }
+        $r = Invoke-ExecStep @{ file = 'python'; args = @('-c', 'import sys; sys.stdout.buffer.write(bytes.fromhex("8fe0a8a2a5e2"))'); outputEncoding = 'cp866' }
+        if ($r.status -ne 'ok' -or $r.output -cne 'Привет') { throw $r.output }
+        $r = Invoke-ExecStep @{ file = 'python'; args = @('-c', 'import sys; sys.stdout.buffer.write(bytes.fromhex("d09fd180d0b8d0b2d0b5d182"))') }
+        if ($r.status -ne 'ok' -or $r.output -cne 'Привет') { throw $r.output }
+        $r = Invoke-PythonStep @{ code = 'import time; print("Привет"); time.sleep(10)'; timeout = 2 }
+        if ($r.status -ne 'error' -or $r.output -notmatch 'Привет' -or $r.output -notmatch 'таймаут') { throw $r.output }
+        Pass 'python/exec: UTF-8, CP1251, stderr, exit status, validation'
+    } catch { Fail ('child encoding: ' + $_.Exception.Message) }
+
 
     try {
         $started = Get-Date
@@ -361,6 +388,7 @@ try {
             catch { Fail ('не загрузилась функция {0}: {1}' -f $def.Name, $_.Exception.Message) }
         }
         . (Join-Path $RepoRoot 'bridge/hosts.ps1')
+        . (Join-Path $RepoRoot 'bridge/child.ps1')
         Check-Computers
         Check-CoreFunctions
     }

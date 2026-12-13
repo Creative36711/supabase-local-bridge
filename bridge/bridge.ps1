@@ -74,6 +74,7 @@ $script:CancelKey = $null
 $script:PluginContext = $null
 
 . (Join-Path $PSScriptRoot 'hosts.ps1')
+. (Join-Path $PSScriptRoot 'child.ps1')
 
 # ---------------------------------------------------------------- console ----
 function Say {
@@ -375,69 +376,12 @@ function Quote-Arg {
     return '"' + ($Value -replace '(\\*)"', '$1$1\"') + '"'
 }
 
-function Invoke-Child {
-    <# Запуск программы с таймаутом. Чтение потоков асинхронное: если читать
-       синхронно, процесс с большим выводом заполнит буфер и повиснет.
-       Возвращает код возврата, stdout, stderr и признак таймаута. #>
-    param(
-        [string]$File,
-        [string]$Arguments = '',
-        [int]$TimeoutSec = 120,
-        [string]$WorkDir = '',
-        [hashtable]$EnvVars = $null
-    )
-    $psi = New-Object Diagnostics.ProcessStartInfo
-    $psi.FileName = $File
-    $psi.Arguments = $Arguments
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-    try { $psi.StandardOutputEncoding = [Text.Encoding]::UTF8 } catch { }
-    try { $psi.StandardErrorEncoding = [Text.Encoding]::UTF8 } catch { }
-    if ($WorkDir) { $psi.WorkingDirectory = $WorkDir }
-    if ($EnvVars) {
-        foreach ($k in $EnvVars.Keys) {
-            if ($psi.EnvironmentVariables.ContainsKey($k)) { $psi.EnvironmentVariables[$k] = [string]$EnvVars[$k] }
-            else { $psi.EnvironmentVariables.Add($k, [string]$EnvVars[$k]) }
-        }
-    }
-    $p = New-Object Diagnostics.Process
-    $p.StartInfo = $psi
-    $started = Get-Date
-    $null = $p.Start()
-    $outTask = $p.StandardOutput.ReadToEndAsync()
-    $errTask = $p.StandardError.ReadToEndAsync()
-    $timedOut = $false
-    $lastPulse = Get-Date
-    while (-not $p.WaitForExit(1000)) {
-        if (((Get-Date) - $started).TotalSeconds -ge [Math]::Max(1, $TimeoutSec)) { break }
-        if ($script:RemoteExecution -and ((Get-Date) - $lastPulse).TotalSeconds -ge 25) {
-            try { Send-Hello | Out-Null } catch { Log ('heartbeat: ' + $_.Exception.Message) 'warn' }
-            $lastPulse = Get-Date
-        }
-    }
-    if (-not $p.HasExited) {
-        $timedOut = $true
-        try { $p.Kill() } catch { }
-    }
-    try { $p.WaitForExit() } catch { }
-    $out = ''
-    $err = ''
-    try { $out = $outTask.Result } catch { }
-    try { $err = $errTask.Result } catch { }
-    $code = $null
-    try { $code = $p.ExitCode } catch { }
-    $ms = [int]((Get-Date) - $started).TotalMilliseconds
-    try { $p.Dispose() } catch { }
-    return @{ code = $code; out = $out; err = $err; ms = $ms; timedout = $timedOut }
-}
-
 function Format-Child {
     param($Run)
     $parts = @()
     if ($Run.out) { $parts += $Run.out.TrimEnd() }
     if ($Run.err) { $parts += ('[stderr]' + "`n" + $Run.err.TrimEnd()) }
+    if ($Run.readError) { $parts += ('[bridge: ' + $Run.readError + ']') }
     if ($Run.timedout) { $parts += '[таймаут: процесс остановлен]' }
     if ($Run.code -ne $null -and $Run.code -ne 0) { $parts += ('[код возврата: ' + $Run.code + ']') }
     return ($parts -join "`n")
@@ -482,7 +426,7 @@ function Invoke-PsStep {
         $run = Invoke-Child -File $shell -Arguments $childArgs -TimeoutSec $timeout
         $text = Format-Child $run
         if ($text.Length -gt $script:MaxOutput) { $text = $text.Substring(0, $script:MaxOutput) + "`n...[обрезано]" }
-        if ($run.timedout -or $run.code -ne 0) { return (Reply 'error' $text) }
+        if ($run.readError -or $run.timedout -or $run.code -ne 0) { return (Reply 'error' $text) }
         return (Reply 'ok' $text)
     } catch {
         return (Reply 'error' ('ps: не удалось запустить изолированный PowerShell (' + $_.Exception.Message + ')'))
@@ -514,14 +458,14 @@ function Invoke-PythonStep {
     $timeout = 300
     if ($Step.timeout) { $timeout = [int]$Step.timeout }
     try {
-        $run = Invoke-Child -File $exe -Arguments ($argsList -join ' ') -TimeoutSec $timeout
+        $run = Invoke-Child -File $exe -Arguments ($argsList -join ' ') -TimeoutSec $timeout -EnvVars @{ PYTHONIOENCODING = 'utf-8' }
     } catch {
         return (Reply 'error' ('python: не удалось запустить (' + $_.Exception.Message + ')'))
     } finally {
         if ($tmp) { try { [IO.File]::Delete($tmp) } catch { } }
     }
     $text = Format-Child $run
-    if ($run.timedout -or ($run.code -ne $null -and $run.code -ne 0)) { return (Reply 'error' $text) }
+    if ($run.readError -or $run.timedout -or ($run.code -ne $null -and $run.code -ne 0)) { return (Reply 'error' $text) }
     return (Reply 'ok' $text)
 }
 
@@ -562,13 +506,16 @@ function Invoke-ExecStep {
         foreach ($entry in $entries) { $extra[$entry.name] = $entry.value }
     }
     try {
-        $run = Invoke-Child -File $file -Arguments $argLine -TimeoutSec $timeout -WorkDir $runDir -EnvVars $extra
+        $common = Resolve-ChildEncoding $Step.outputEncoding 'outputEncoding'
+        $stdout = Resolve-ChildEncoding $Step.stdoutEncoding 'stdoutEncoding' $common
+        $stderr = Resolve-ChildEncoding $Step.stderrEncoding 'stderrEncoding' $common
+        $run = Invoke-Child -OutputEncoding $stdout -ErrorEncoding $stderr -File $file -Arguments $argLine -TimeoutSec $timeout -WorkDir $runDir -EnvVars $extra
     } catch {
         return (Reply 'error' ('exec: не удалось запустить (' + $_.Exception.Message + ')'))
     }
     $text = Format-Child $run
     if (-not $text) { $text = '(нет вывода)' }
-    if ($run.timedout) { return (Reply 'error' $text) }
+    if ($run.readError -or $run.timedout) { return (Reply 'error' $text) }
     if ($run.code -ne $null -and $run.code -ne 0) { return (Reply 'error' $text) }
     return (Reply 'ok' $text)
 }
