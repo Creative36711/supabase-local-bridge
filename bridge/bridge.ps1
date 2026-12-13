@@ -457,52 +457,46 @@ function Invoke-PsStep {
     $code = [string]$Step.code
     if (-not $code.Trim()) { return (Reply 'error' 'ps: в шаге нет поля code') }
 
-    # что видно внутри кода: корни и версия. Нарочно в области видимости функции:
-    # блок кода вызывается отсюда и наследует её.
-    $RelayHome = $script:HomeDir
-    $RelayRoot = $script:RepoDir
-    $RelayVersion = $script:RelayVersion
-    $RelayHost = $script:HostId
-    $RelayTask = $script:CurrentTaskId
-    foreach ($entry in (Get-MapEntries $Step.vars)) {
-        try { Set-Variable -Name $entry.name -Value $entry.value -Scope Local } catch { }
+    # Произвольный PS-код может вызвать exit, изменить глобальные обработчики,
+    # завершить свой процесс или зависнуть. Запускаем каждый шаг в отдельном
+    # powershell.exe: его сбой не может завершить сам мост. Временные файлы
+    # передаются как UTF-8, чтобы кириллица в коде/переменных не зависела от ACP.
+    $configPath = Join-Path $env:TEMP ('relay-ps-' + [guid]::NewGuid().ToString('N') + '.json')
+    $timeout = 300
+    if ($Step.timeout) {
+        try { $timeout = [Math]::Max(1, [int]$Step.timeout) }
+        catch { return (Reply 'error' 'ps: timeout должен быть целым числом секунд') }
     }
 
-    $prev = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    $out = $null
-    $failed = $false
-    # Сбрасываем $LASTEXITCODE: код предыдущей нативной команды самого моста
-    # не должен уронить шаг, в котором нативных команд не было вовсе.
-    $global:LASTEXITCODE = 0
-    try {
-        $block = [ScriptBlock]::Create($code)
-        $out = & $block 2>&1
-        foreach ($item in @($out)) {
-            if ($item -is [Management.Automation.ErrorRecord]) {
-                # stderr нативной команды (git, cmd...) при 2>&1 PowerShell 5.1
-                # превращает в ErrorRecord с FQID NativeCommandError — это вывод,
-                # а не сбой шага: git push пишет прогресс в stderr при exit 0.
-                if ([string]$item.FullyQualifiedErrorId -like 'NativeCommandError*') { continue }
-                $failed = $true
-            }
-        }
-        # Ненулевой код последней нативной команды — тоже ошибка шага.
-        # Промежуточные коды проверяй в самом коде шага ($LASTEXITCODE).
-        if (-not $failed -and $LASTEXITCODE -ne 0) {
-            $failed = $true
-            $out = @($out) + @('[код возврата последней нативной команды: ' + $LASTEXITCODE + ']')
-        }
-    } catch {
-        $failed = $true
-        $out = @($_ | Out-String)
-    } finally {
-        $ErrorActionPreference = $prev
+    $vars = @{}
+    foreach ($entry in (Get-MapEntries $Step.vars)) { $vars[[string]$entry.name] = $entry.value }
+    $config = @{
+        code = $code
+        vars = $vars
+        home = $script:HomeDir
+        root = $script:RepoDir
+        version = $script:RelayVersion
+        host = $script:HostId
+        task = $script:CurrentTaskId
     }
-    $text = Out-Text $out
-    if ($text.Length -gt $script:MaxOutput) { $text = $text.Substring(0, $script:MaxOutput) + "`n...[обрезано]" }
-    if ($failed) { return (Reply 'error' $text) }
-    return (Reply 'ok' $text)
+
+    try {
+        Write-Text -Path $configPath -Text ($config | ConvertTo-Json -Depth 30)
+        $shell = Join-Path $PSHOME 'powershell.exe'
+        if (-not (Test-Path $shell)) { $shell = Join-Path $PSHOME 'pwsh.exe' }
+        $scriptPath = Join-Path $PSScriptRoot 'ps-step.ps1'
+        $childArgs = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ' +
+                     (Quote-Arg $scriptPath) + ' ' + (Quote-Arg $configPath)
+        $run = Invoke-Child -File $shell -Arguments $childArgs -TimeoutSec $timeout
+        $text = Format-Child $run
+        if ($text.Length -gt $script:MaxOutput) { $text = $text.Substring(0, $script:MaxOutput) + "`n...[обрезано]" }
+        if ($run.timedout -or $run.code -ne 0) { return (Reply 'error' $text) }
+        return (Reply 'ok' $text)
+    } catch {
+        return (Reply 'error' ('ps: не удалось запустить изолированный PowerShell (' + $_.Exception.Message + ')'))
+    } finally {
+        try { if ([IO.File]::Exists($configPath)) { [IO.File]::Delete($configPath) } } catch { }
+    }
 }
 
 function Invoke-PythonStep {

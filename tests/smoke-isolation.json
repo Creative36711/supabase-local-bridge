@@ -1,0 +1,16 @@
+{
+  "_note": "Проверка: exit в PS-шаге завершает только дочерний PowerShell, а не процесс моста.",
+  "kind": "smoke",
+  "title": "изоляция PowerShell шага",
+  "continue_on_error": true,
+  "steps": [
+    {
+      "action": "ps",
+      "code": "exit 37"
+    },
+    {
+      "action": "ps",
+      "code": "'marker-after-ps-exit'"
+    }
+  ]
+}
