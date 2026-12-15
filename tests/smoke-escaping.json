@@ -1,0 +1,17 @@
+{
+  "_note": "Регрессия экранирования: сложная строка (одинарные и двойные кавычки, обратные слеши, путь C:\\путь, кириллица, перенос строки, таб, $$) доходит до шагов ps и python без искажений. tools/win_smoke.ps1 сверяет содержимое файла и sha256 независимо от этого JSON.",
+  "kind": "smoke-escaping",
+  "title": "сложные строки",
+  "steps": [
+    {
+      "_note": "команда с кавычками обоих видов, слешами и переносом внутри кода",
+      "action": "ps",
+      "code": "$s = 'it''s \"quoted\" C:\\путь\\файл.txt — привет' + \"`n\" + 'вторая строка' + \"`t\" + 'с табом $$ ; --'; $enc = New-Object Text.UTF8Encoding $false; $d = Join-Path $RelayRoot 'tests/tmp'; [IO.Directory]::CreateDirectory($d) | Out-Null; [IO.File]::WriteAllText((Join-Path $d 'escaping.txt'), $s, $enc); 'ps-escaping-ok'"
+    },
+    {
+      "_note": "та же строка внутри кода python",
+      "action": "python",
+      "code": "import hashlib\ns = \"it's \\\"quoted\\\" C:\\\\путь\\\\файл.txt — привет\\nвторая строка\\tс табом $$ ; --\"\nprint('py-hash', hashlib.sha256(s.encode('utf-8')).hexdigest())"
+    }
+  ]
+}

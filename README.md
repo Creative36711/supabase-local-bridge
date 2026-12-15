@@ -62,6 +62,10 @@ select action, status, ms, left(output, 400) from relay_steps
  where task_id = '<id>' order by id;
 ```
 
+Для шагов с кавычками, `C:\путями`, переносами строк и кириллицей не собирайте SQL
+руками: `python tools/dispatch_sql.py steps.json` возвращает готовый запрос
+`relay_dispatch` с безопасным экранированием.
+
 Подробности формата шагов — [`docs/usage.md`](docs/usage.md).
 
 ## Что где лежит
@@ -75,6 +79,7 @@ db/board-drop.sql                          очистка устаревшего
 plugins/                                   примеры плагинов (hello, echo)
 tests/                                     задачи для сквозного прогона шагов
 tools/shot.ps1                           снимок экрана (без сети)
+tools/dispatch_sql.py                    шаги (JSON) -> готовый SQL для relay_dispatch
 tools/drive-put.ps1                      загрузка файла в Drive по URL сессии
 tools/browser/agent.mjs                    видимый браузер по заказу: профиль, снимок, текст
 tools/browser/install.ps1                  разовая установка node-зависимости и chromium
