@@ -17,6 +17,7 @@
       5. провал шага останавливает задачу и даёт ненулевой код;
       6. status / plugins / stop запускаются и возвращают 0;
       7. tools\shot.ps1 отвечает на -SelfTest (снимок без экрана и сети).
+      8. сложные строки (кавычки, слеши, переносы, кириллица) доходят до шагов без искажений.
 
     Логи job-а на GitHub бывают недоступны, поэтому каждая проблема печатается
     ещё и как аннотация `::error title=win_smoke::` — она приходит в check-run и
@@ -34,6 +35,7 @@ $script:SmokeOk = Join-Path $RepoRoot 'tests\smoke.json'
 $script:SmokeBad = Join-Path $RepoRoot 'tests\smoke-fail.json'
 $script:SmokeBadNative = Join-Path $RepoRoot 'tests\smoke-fail-native.json'
 $script:SmokeIsolation = Join-Path $RepoRoot 'tests\smoke-isolation.json'
+$script:SmokeEscaping = Join-Path $RepoRoot 'tests\smoke-escaping.json'
 $script:TmpRoot = Join-Path $RepoRoot 'tests\tmp'
 
 $script:Passed = 0
@@ -319,6 +321,32 @@ function Check-Failure {
     else { Fail 'exit внутри ps завершил весь процесс моста или оборвал задачу' }
 }
 
+function Check-Escaping {
+    Section 'сложные строки: кавычки, слеши, переносы, кириллица'
+    $r = Invoke-BridgeCli @('task', '-TaskFile', $script:SmokeEscaping)
+    Diag 'escaping exit' ([string]$r.code)
+    Diag 'вывод escaping' ($r.lines -join ' // ')
+    if ($r.code -eq 0) { Pass 'задача экранирования прошла (exit 0)' }
+    else {
+        Fail ('прогон экранирования вернул ' + $r.code)
+        foreach ($line in @($r.lines | Select-Object -Last 25)) { Write-Host ('        ' + $line) -ForegroundColor DarkYellow }
+    }
+    if ($r.text -match [regex]::Escape('ps-escaping-ok')) { Pass 'ps-шаг вернул маркер' }
+    else { Fail 'в выводе нет ps-escaping-ok' }
+    # Ожидаемая строка собирается здесь, а не берётся из JSON: если бы в пути
+    # потерялся слеш, кавычка или перенос, сравнение провалилось бы.
+    $expected = 'it''s "quoted" C:\путь\файл.txt — привет' + [char]10 + 'вторая строка' + [char]9 + 'с табом $$ ; --'
+    $escFile = Join-Path $script:TmpRoot 'escaping.txt'
+    if (Test-Path $escFile) {
+        $text = [IO.File]::ReadAllText($escFile, [Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+        if ($text -ceq $expected) { Pass 'файл: сложная строка совпала символ-в-символ' }
+        else { Fail ('файл: содержимое не совпало: ' + ($text -replace "`n", '\n')) }
+    } else { Fail 'файл escaping.txt не создан' }
+    $hex = -join ([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($expected)) | ForEach-Object { $_.ToString('x2') })
+    if ($r.text -match [regex]::Escape('py-hash ' + $hex)) { Pass 'python-шаг получил ту же строку' }
+    else { Fail ('в выводе нет py-hash ' + $hex) }
+}
+
 function Check-Cli {
     Section 'CLI'
     foreach ($mode in @('plugins', 'status', 'stop')) {
@@ -394,6 +422,7 @@ try {
     }
 
     Check-Steps
+    Check-Escaping
     Check-Failure
     Check-Cli
     Check-Shot
