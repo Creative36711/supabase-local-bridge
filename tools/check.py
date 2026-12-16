@@ -6,7 +6,7 @@
 1. `.ps1` — UTF-8 BOM, CRLF, синтаксис (tree-sitter), ловушка `$name:`,
    затенение параметров.
 2. `.bat` — CRLF (cmd с LF ломается на метках и `if errorlevel`).
-3. `config/channel.json` — есть url и key.
+3. `config/channel.json` — не содержит адресов или ключей личного Supabase-проекта.
 4. `db/`, `bridge/`, `tools/` — нет доменных слов: ядро не знает про задачи.
 5. `.mjs` — синтаксис через `node --check` (если в системе есть node).
 5. `bridge/bridge.ps1` — бюджет размера: ядро не растёт, новое идёт в плагины.
@@ -146,13 +146,11 @@ def check_channel_config() -> list[str]:
         doc = json.loads(path.read_text(encoding='utf-8'))
     except json.JSONDecodeError as exc:
         return [f'config/channel.json не разбирается: {exc}']
-    out = []
-    for key in ('url', 'key'):
-        if not doc.get(key):
-            out.append(f'config/channel.json: нет {key}')
-    if doc.get('key') and not str(doc['key']).startswith('sb_publishable_'):
-        out.append('config/channel.json: ключ должен быть publishable, не secret')
-    return out
+    if 'url' in doc or 'key' in doc or 'project' in doc:
+        return ['config/channel.json: личные параметры Supabase не должны попадать в Git']
+    if not doc.get('_note'):
+        return ['config/channel.json: ожидается пояснение о локальной конфигурации']
+    return []
 
 
 def check_boundary() -> list[str]:

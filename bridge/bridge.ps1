@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
     relay — мост между песочницей (ассистентом) и этим компьютером.
 
@@ -196,20 +196,49 @@ function Test-Elevated {
 
 # ----------------------------------------------------------------- канал -----
 function Get-Channel {
-    <# Публичная часть канала: лежит в репозитории, коммитить безопасно.
-       Ключ не читает таблицы — он даёт только execute на relay_* функции. #>
+    <# Настройки принадлежат пользователю и живут вне репозитория. Публичный
+       publishable key даёт только разрешённые RPC; service_role здесь запрещён. #>
     if ($script:Channel) { return $script:Channel }
-    $path = Join-Path $script:RepoDir 'config\channel.json'
-    $doc = Read-Json $path
-    if (-not $doc -or -not $doc.url -or -not $doc.key) {
-        throw "нет $path (нужны url и key)"
+    $doc = Read-Json $script:ConfigFile
+    if (-not $doc -or -not $doc.channel_url -or -not $doc.channel_key) {
+        throw 'не настроен Supabase: запусти start.bat и укажи URL и publishable key проекта personal'
     }
     $script:Channel = @{
-        url         = ([string]$doc.url).TrimEnd('/')
-        key         = [string]$doc.key
-        enroll_code = [string]$doc.enroll_code
+        url         = ([string]$doc.channel_url).TrimEnd('/')
+        key         = [string]$doc.channel_key
+        enroll_code = ''
     }
     return $script:Channel
+}
+
+function Set-ChannelConfig {
+    <# Первый запуск спрашивает credentials проекта пользователя и сохраняет их
+       только в %USERPROFILE%\relay\config.json, никогда не в репозитории. #>
+    $existing = Read-Json $script:ConfigFile
+    if ($existing -and $existing.channel_url -and $existing.channel_key) { return }
+    if ($script:Quiet) { throw 'нет локальной конфигурации Supabase; запусти start.bat интерактивно' }
+    Head 'Настройка своего Supabase проекта personal'
+    Say '  В Supabase открой Project Settings -> API и скопируй Project URL'
+    Say '  и publishable key (sb_publishable_...). Не используй secret/service_role.'
+    $url = (Read-Host '  Project URL').Trim().TrimEnd('/')
+    if ($url -notmatch '^https://[a-z0-9-]+\.supabase\.co$') {
+        throw 'ожидался URL вида https://<project-ref>.supabase.co'
+    }
+    $key = (Read-Host '  Publishable key (sb_publishable_...)').Trim()
+    if ($key -notmatch '^sb_publishable_[A-Za-z0-9_-]+$') {
+        throw 'ожидался publishable key с префиксом sb_publishable_; secret/service_role использовать нельзя'
+    }
+    $cfg = @{}
+    if ($existing) {
+        foreach ($prop in $existing.PSObject.Properties) { $cfg[$prop.Name] = $prop.Value }
+    }
+    [void]$cfg.Remove('channel')
+    [void]$cfg.Remove('project')
+    $cfg['channel_url'] = $url
+    $cfg['channel_key'] = $key
+    Write-Json -Path $script:ConfigFile -Object $cfg
+    $script:Channel = $null
+    Ok 'параметры Supabase сохранены только на этом компьютере'
 }
 
 function Invoke-Rpc {
@@ -1064,6 +1093,7 @@ function Mode-Setup {
     Remove-Legacy
 
     Head '2/4 канал'
+    Set-ChannelConfig
     $ch = Get-Channel
     Ok ('supabase: ' + $ch.url)
     Ok ('ПК: ' + $script:HostId)
@@ -1112,16 +1142,18 @@ function Mode-Setup {
     if (@($probe.steps).Count -gt 0) { $first = [string]@($probe.steps)[0].output }
     Ok ('шаг ps работает: ' + ($first -replace "`r?`n", ' '))
 
-    $cfg = @{
-        version        = $script:RelayVersion
-        host           = $script:HostId
-        repo_dir       = $script:RepoDir
-        channel        = $ch.url
-        plugins        = @()
-        plugin_settings = @{}
-        poll_seconds   = $script:PollSecs
-        configured_at  = (Get-Date).ToUniversalTime().ToString('o')
+    $oldCfg = Read-Json $script:ConfigFile
+    $cfg = @{}
+    if ($oldCfg) {
+        foreach ($prop in $oldCfg.PSObject.Properties) { $cfg[$prop.Name] = $prop.Value }
     }
+    $cfg['version'] = $script:RelayVersion
+    $cfg['host'] = $script:HostId
+    $cfg['repo_dir'] = $script:RepoDir
+    $cfg['plugins'] = @()
+    if (-not $cfg['plugin_settings']) { $cfg['plugin_settings'] = @{} }
+    $cfg['poll_seconds'] = $script:PollSecs
+    $cfg['configured_at'] = (Get-Date).ToUniversalTime().ToString('o')
     Write-Json -Path $script:ConfigFile -Object $cfg
     Save-Token (Get-Token)
     Set-Session -Open $false

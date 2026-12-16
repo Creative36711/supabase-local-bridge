@@ -1,6 +1,3 @@
 {
-  "_note": "Публичный publishable-ключ не читает таблицы. Новые ПК регистрируются автоматически через relay_register в состоянии pending; первый доступ подтверждает агент через Supabase. Токен и уникальный host.id хранятся только в %USERPROFILE%\\relay, вне git.",
-  "url": "https://exkecvzxmlqkerrgngfp.supabase.co",
-  "key": "sb_publishable_Ln01zpnYOKH_TMz9sbMbHQ_hIde9BbJ",
-  "project": "relay-bridge (exkecvzxmlqkerrgngfp, eu-central-1)"
+  "_note": "Шаблон без адреса и ключей проекта. При первом запуске параметры пользовательского проекта personal сохраняются только в %USERPROFILE%\\relay\\config.json."
 }
