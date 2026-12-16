@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
     relay — мост между песочницей (ассистентом) и этим компьютером.
 
