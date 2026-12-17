@@ -114,14 +114,14 @@ function Write-Text {
           доступе», поэтому сначала снимаем атрибут;
        2) файл может быть открыт на чтение другим процессом — не открываем его
           монопольно. #>
-    param([string]$Path, [string]$Text, [switch]$Hidden)
+    param([string]$Path, [string]$Text, [switch]$Hidden, [switch]$Bom)
     $dir = Split-Path $Path -Parent
     if ($dir -and -not [IO.Directory]::Exists($dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     if ($null -eq $Text) { $Text = '' }
     if ([IO.File]::Exists($Path)) {
         try { [IO.File]::SetAttributes($Path, [IO.FileAttributes]::Normal) } catch { }
     }
-    $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes($Text)
+    $bytes = (New-Object Text.UTF8Encoding(($Bom -eq $true))).GetBytes($Text)
     $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
     try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
     if ($Hidden) {
@@ -680,6 +680,10 @@ function Invoke-FileStep {
         $text = [string]$Step.content
         if ([string]$Step.encoding -eq '1251') {
             Write-Bytes -Path $target -Bytes ([Text.Encoding]::GetEncoding(1251).GetBytes($text))
+        } elseif ([string]$Step.encoding -match '^(utf8)?bom$') {
+            # 5.1 читает UTF-8 без BOM в системной кодовой странице, и доставленный
+            # .ps1 с кириллицей не разбирается вовсе. BOM — единственный признак UTF-8.
+            Write-Text -Path $target -Text $text -Bom
         } else {
             Write-Text -Path $target -Text $text
         }

@@ -13,7 +13,7 @@
       3. функции ядра напрямую (dot-source из AST): Reply, Write-Text -Hidden,
          Get-MapEntries, Expand-Placeholders, Quote-Arg, Out-Text, Invoke-Child,
          задания: таймаут -> статус/логи/ожидание/отмена;
-      4. сквозной прогон шагов через CLI: ps, python, exec, file (utf8 и 1251),
+      4. сквозной прогон шагов через CLI: ps, python, exec, file (utf8, utf8bom, 1251),
          download и оба вида плагинов;
       5. провал шага останавливает задачу и даёт ненулевой код;
       6. status / plugins / stop запускаются и возвращают 0;
@@ -299,6 +299,16 @@ function Check-Steps {
         if ($same) { Pass 'шаг file: encoding 1251 даёт правильные байты' }
         else { Fail ('шаг file 1251: ' + (($bytes | ForEach-Object { $_.ToString('x2') }) -join ' ')) }
     } else { Fail 'шаг file 1251: файл не создан' }
+
+    $bomFile = Join-Path $script:TmpRoot 'bom.txt'
+    if (Test-Path $bomFile) {
+        $head = [IO.File]::ReadAllBytes($bomFile)
+        # 5.1 читает UTF-8 без BOM в системной кодовой странице: доставленный .ps1
+        # с кириллицей не разбирается вовсе. BOM — единственный признак UTF-8 для него.
+        $hasBom = ($head.Length -gt 3 -and $head[0] -eq 0xEF -and $head[1] -eq 0xBB -and $head[2] -eq 0xBF)
+        if ($hasBom) { Pass 'шаг file: encoding utf8bom ставит BOM' }
+        else { Fail ('шаг file utf8bom: первые байты ' + (($head[0..2] | ForEach-Object { $_.ToString('x2') }) -join ' ')) }
+    } else { Fail 'шаг file utf8bom: файл не создан' }
 
     $downloaded = Join-Path $script:TmpRoot 'readme.md'
     if ((Test-Path $downloaded) -and (New-Object IO.FileInfo($downloaded)).Length -gt 100) {
