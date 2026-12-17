@@ -24,7 +24,9 @@ $script:RelayZipUrl = 'https://codeload.github.com/Creative36711/supabase-local-
 $script:RelayVerUrl = 'https://raw.githubusercontent.com/Creative36711/supabase-local-bridge/main/bridge/version.json'
 
 # Что считается кодом моста: только эти пути обновляются и чистятся.
-$script:RelayManagedDirs  = @('bridge', 'tools', 'db', 'docs', 'tests', 'config')
+# plugins вместе с мостом: иначе плагин, добавленный в репозиторий, не доедет до
+# уже установленных копий, а удалённый — останется и продолжит грузиться.
+$script:RelayManagedDirs  = @('bridge', 'tools', 'db', 'docs', 'tests', 'config', 'plugins')
 $script:RelayManagedRoots = @('README.md', 'AGENTS.md')
 # Что остаётся на диске при любом обновлении.
 $script:RelayKeepDirs  = @('.git', '.venv', 'node_modules', '.cache', 'work', 'shots', 'out', 'local', 'logs', 'tmp')

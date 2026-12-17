@@ -491,7 +491,8 @@ function Check-Update {
     } catch { Fail ('сравнение версий: ' + $_.Exception.Message) }
 
     try {
-        $ours = (Test-RelayManagedPath 'bridge\jobs.ps1') -and (Test-RelayManagedPath 'start.bat') -and (Test-RelayManagedPath 'docs\jobs.md')
+        $ours = (Test-RelayManagedPath 'bridge\jobs.ps1') -and (Test-RelayManagedPath 'start.bat') -and
+                (Test-RelayManagedPath 'docs\jobs.md') -and (Test-RelayManagedPath 'plugins\projects\project.ps1')
         $theirs = (Test-RelayManagedPath 'work\job.json') -or (Test-RelayManagedPath 'local\mine.ps1') -or
                   (Test-RelayManagedPath '.git\config') -or (Test-RelayManagedPath 'shots\page.png') -or
                   (Test-RelayManagedPath 'tests\tmp\a.json') -or (Test-RelayManagedPath 'notes.txt')
@@ -504,18 +505,18 @@ function Check-Update {
     try {
         $from = Join-Path $sandbox 'src'
         $into = Join-Path $sandbox 'dst'
-        foreach ($rel in @('bridge\bridge.ps1', 'bridge\update.ps1', 'bridge\jobs.ps1', 'bridge\version.json', 'docs\new.md', 'start.bat')) {
+        foreach ($rel in @('bridge\bridge.ps1', 'bridge\update.ps1', 'bridge\jobs.ps1', 'bridge\version.json', 'docs\new.md', 'start.bat', 'plugins\projects\project.ps1')) {
             $path = Join-Path $from $rel
             New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
             Set-Content -Path $path -Value 'same' -Encoding ASCII
         }
-        foreach ($rel in @('bridge\bridge.ps1', 'bridge\stale.ps1', 'docs\gone.md', 'work\job.json', 'local\mine.ps1', 'notes.txt')) {
+        foreach ($rel in @('bridge\bridge.ps1', 'bridge\stale.ps1', 'docs\gone.md', 'plugins\gone.md', 'work\job.json', 'local\mine.ps1', 'notes.txt')) {
             $path = Join-Path $into $rel
             New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
             Set-Content -Path $path -Value 'same' -Encoding ASCII
         }
         $plan = Sync-RelayCopy -Source $from -Target $into
-        if (@($plan.removed).Count -eq 2 -and @($plan.added).Count -eq 5) { Pass ('план обновления: +' + @($plan.added).Count + ' -' + @($plan.removed).Count) }
+        if (@($plan.removed).Count -eq 3 -and @($plan.added).Count -eq 6) { Pass ('план обновления: +' + @($plan.added).Count + ' -' + @($plan.removed).Count) }
         else { Fail ('план обновления: added=' + (@($plan.added) -join ',') + ' removed=' + (@($plan.removed) -join ',')) }
 
         $done = Sync-RelayCopy -Source $from -Target $into -Apply
@@ -524,12 +525,15 @@ function Check-Update {
         $keptNote = Test-Path (Join-Path $into 'notes.txt')
         $goneStale = -not (Test-Path (Join-Path $into 'bridge\stale.ps1'))
         $goneDocs = -not (Test-Path (Join-Path $into 'docs\gone.md'))
+        $gonePlugin = -not (Test-Path (Join-Path $into 'plugins\gone.md'))
+        $newPlugin = Test-Path (Join-Path $into 'plugins\projects\project.ps1')
         $newDoc = Test-Path (Join-Path $into 'docs\new.md')
-        if ($done.ok -and $keptWork -and $keptMine -and $keptNote -and $goneStale -and $goneDocs -and $newDoc) {
-            Pass 'синхронизация: лишнее удалено, чужое сохранено'
+        if ($done.ok -and $keptWork -and $keptMine -and $keptNote -and $goneStale -and $goneDocs -and $newDoc -and $gonePlugin -and $newPlugin) {
+            Pass 'синхронизация: лишнее удалено, чужое сохранено (плагины едут)'
         } else {
             Fail ('синхронизация: ok=' + $done.ok + ' work=' + $keptWork + ' local=' + $keptMine + ' notes=' + $keptNote +
-                  ' stale=' + $goneStale + ' docs=' + $goneDocs + ' new=' + $newDoc + ' err=' + $done.error)
+                  ' stale=' + $goneStale + ' docs=' + $goneDocs + ' new=' + $newDoc + ' old=' + $gonePlugin + ' plug=' + $newPlugin +
+                  ' err=' + $done.error)
         }
 
         $broken = Sync-RelayCopy -Source (Join-Path $sandbox 'nowhere') -Target $into
@@ -581,6 +585,136 @@ function Check-Schema {
         if ($state.need -ge 1 -and -not $state.ok) { Pass ('нужная схема известна: ' + $state.need) }
         else { Fail ('нужная схема не определена: ' + $state.need) }
     } catch { Fail ('схема: ' + $_.Exception.Message) }
+}
+
+function Check-ProjectPlugin {
+    Section 'плагин projects: git-инструмент (локально, без сети)'
+    $pluginDir = Join-Path $RepoRoot 'plugins\projects'
+    $pluginPath = Join-Path $pluginDir 'project.ps1'
+    if (-not (Test-Path $pluginPath)) { Fail 'нет plugins\projects\project.ps1'; return }
+    try { . $pluginPath } catch { Fail ('плагин не подключился: ' + $_.Exception.Message); return }
+    # В мосте Reply и Get-PluginDir плагин получает как свои собственные функции
+    # (Import-Plugins собирает для него модуль), контекст — $script:PluginContext.
+    # Здесь файл подключён напрямую, поэтому берём те же функции из ядра: так
+    # проверяется настоящий контракт, а не его копия в тесте.
+    foreach ($hostFn in @('Reply', 'Get-PluginDir')) {
+        if (-not (Get-Command $hostFn -ErrorAction SilentlyContinue)) { Fail ('плагину нечем ответить: в ядре нет ' + $hostFn); return }
+    }
+    $script:PluginContext = @{ id = 'projects'; dir = $pluginDir }
+
+    $manifest = Get-RelayManifest
+    $want = @('project_register', 'project_sync', 'project_status', 'project_list', 'project_forget')
+    $missing = @($want | Where-Object { @($manifest.actions) -notcontains $_ })
+    if ($manifest.api -eq 1 -and $missing.Count -eq 0) { Pass ('манифест: ' + (@($manifest.actions) -join ', ')) }
+    else { Fail ('манифест: api=' + $manifest.api + ' нет: ' + ($missing -join ',')) }
+
+    $badName = Invoke-RelayStep ([pscustomobject]@{ action = 'project_register'; name = 'плохое имя'; repo = 'https://example.com/a.git'; dir = 'C:\work\a' })
+    $badRepo = Invoke-RelayStep ([pscustomobject]@{ action = 'project_register'; name = 'smoke-ssh'; repo = 'git@github.com:a/b.git'; dir = 'C:\work\b' })
+    $badDir = Invoke-RelayStep ([pscustomobject]@{ action = 'project_register'; name = 'smoke-rel'; repo = 'https://example.com/a.git'; dir = 'relative\path' })
+    if ($badName.status -eq 'error' -and $badRepo.status -eq 'error' -and $badDir.status -eq 'error') { Pass 'register: отклоняет ssh, кривое имя и относительный путь' }
+    else { Fail ('register: name=' + $badName.status + ' repo=' + $badRepo.status + ' dir=' + $badDir.status) }
+
+    $git = Get-Command git -ErrorAction SilentlyContinue
+    if (-not $git) { Fail 'git не найден: project_sync не проверить'; return }
+
+    $sandbox = Join-Path $script:TmpRoot ('prj-' + [guid]::NewGuid().ToString('N'))
+    $savedRegistry = $env:RELAY_PROJECTS_FILE
+    function Invoke-TestGit {
+        param([string[]]$TestArgs)
+        $out = @(& git @TestArgs 2>&1)
+        $code = $LASTEXITCODE
+        $lines = @()
+        foreach ($line in $out) { $lines += [string]$line }
+        return @{ code = $code; text = ($lines -join "`n") }
+    }
+    $person = @('-c', 'user.name=smoke', '-c', 'user.email=smoke@local')
+    try {
+        New-Item -ItemType Directory -Path $sandbox -Force | Out-Null
+        $env:RELAY_PROJECTS_FILE = Join-Path $sandbox 'projects.json'
+        $seed = Join-Path $sandbox 'seed'
+        $bare = Join-Path $sandbox 'origin.git'
+        $work = Join-Path $sandbox 'work'
+        New-Item -ItemType Directory -Path $seed -Force | Out-Null
+        Set-Content -Path (Join-Path $seed 'keep.txt') -Value 'one' -Encoding ASCII
+        Set-Content -Path (Join-Path $seed 'old.txt') -Value 'bye' -Encoding ASCII
+        $null = Invoke-TestGit (@('-c', 'init.defaultBranch=main', 'init', $seed))
+        $null = Invoke-TestGit (@('-C', $seed, 'add', '-A'))
+        $null = Invoke-TestGit ($person + @('-C', $seed, 'commit', '-m', 'first'))
+        $null = Invoke-TestGit (@('-c', 'init.defaultBranch=main', 'init', '--bare', $bare))
+        $null = Invoke-TestGit (@('-C', $seed, 'remote', 'add', 'origin', $bare))
+        $push = Invoke-TestGit (@('-C', $seed, 'push', 'origin', 'main'))
+        $firstHead = (Invoke-TestGit (@('-C', $seed, 'rev-parse', 'HEAD'))).text.Trim()
+        if ($push.code -ne 0 -or -not $firstHead) { Fail ('git push: ' + $push.text); return }
+
+        $url = 'file:///' + ($bare -replace '\\', '/')
+        $reg = Invoke-RelayStep ([pscustomobject]@{ action = 'project_register'; name = 'smoke'; repo = $url; dir = $work; branch = 'main' })
+        if ($reg.status -eq 'ok') { Pass ('register: ' + $reg.output) } else { Fail ('register: ' + $reg.output) }
+
+        $sync = Invoke-RelayStep ([pscustomobject]@{ action = 'project_sync'; name = 'smoke' })
+        $both = (Test-Path (Join-Path $work 'keep.txt')) -and (Test-Path (Join-Path $work 'old.txt'))
+        if ($sync.status -eq 'ok' -and [string]$sync.head -eq $firstHead -and $both) { Pass ('sync: клон на ' + $firstHead.Substring(0, 8)) }
+        else { Fail ('sync: status=' + $sync.status + ' head=' + $sync.head + ' want=' + $firstHead + ' files=' + $both + ' | ' + $sync.output) }
+
+        Remove-Item (Join-Path $seed 'old.txt') -Force
+        Set-Content -Path (Join-Path $seed 'new.txt') -Value 'two' -Encoding ASCII
+        Set-Content -Path (Join-Path $seed 'keep.txt') -Value 'changed' -Encoding ASCII
+        $null = Invoke-TestGit (@('-C', $seed, 'add', '-A'))
+        $null = Invoke-TestGit ($person + @('-C', $seed, 'commit', '-m', 'second'))
+        $null = Invoke-TestGit (@('-C', $seed, 'push', 'origin', 'main'))
+        $secondHead = (Invoke-TestGit (@('-C', $seed, 'rev-parse', 'HEAD'))).text.Trim()
+
+        $sync2 = Invoke-RelayStep ([pscustomobject]@{ action = 'project_sync'; name = 'smoke' })
+        $gone = -not (Test-Path (Join-Path $work 'old.txt'))
+        $came = Test-Path (Join-Path $work 'new.txt')
+        $body = ((Get-Content (Join-Path $work 'keep.txt') -Raw) -replace "`r?`n", '').Trim()
+        if ($sync2.status -eq 'ok' -and [string]$sync2.head -eq $secondHead -and $gone -and $came -and $body -eq 'changed') {
+            Pass 'sync: удалённый в репозитории файл удалён в копии'
+        } else {
+            Fail ('sync#2: status=' + $sync2.status + ' head=' + $sync2.head + ' want=' + $secondHead + ' gone=' + $gone + ' came=' + $came + ' body=' + $body)
+        }
+
+        Set-Content -Path (Join-Path $work 'keep.txt') -Value 'local edit' -Encoding ASCII
+        $sync3 = Invoke-RelayStep ([pscustomobject]@{ action = 'project_sync'; name = 'smoke' })
+        $still = ((Get-Content (Join-Path $work 'keep.txt') -Raw) -replace "`r?`n", '').Trim()
+        if ($sync3.status -eq 'ok' -and $sync3.dirty -and [string]$sync3.head -eq $secondHead -and $still -eq 'local edit') {
+            Pass 'локальные правки: обновление не выполнено, ничего не потеряно'
+        } else { Fail ('dirty: status=' + $sync3.status + ' dirty=' + $sync3.dirty + ' body=' + $still) }
+
+        $sync4 = Invoke-RelayStep ([pscustomobject]@{ action = 'project_sync'; name = 'smoke'; force = $true })
+        $restored = ((Get-Content (Join-Path $work 'keep.txt') -Raw) -replace "`r?`n", '').Trim()
+        if ($sync4.status -eq 'ok' -and -not $sync4.dirty -and $restored -eq 'changed') { Pass 'force: правки перезаписаны коммитом' }
+        else { Fail ('force: status=' + $sync4.status + ' dirty=' + $sync4.dirty + ' body=' + $restored) }
+
+        $null = Invoke-TestGit (@('-C', $seed, 'checkout', '-b', 'feature'))
+        Set-Content -Path (Join-Path $seed 'feature.txt') -Value 'wip' -Encoding ASCII
+        $null = Invoke-TestGit (@('-C', $seed, 'add', '-A'))
+        $null = Invoke-TestGit ($person + @('-C', $seed, 'commit', '-m', 'feature'))
+        $null = Invoke-TestGit (@('-C', $seed, 'push', 'origin', 'feature'))
+        $featureHead = (Invoke-TestGit (@('-C', $seed, 'rev-parse', 'HEAD'))).text.Trim()
+        $sync5 = Invoke-RelayStep ([pscustomobject]@{ action = 'project_sync'; name = 'smoke'; ref = 'feature' })
+        $wip = Test-Path (Join-Path $work 'feature.txt')
+        if ($sync5.status -eq 'ok' -and $sync5.detached -and [string]$sync5.head -eq $featureHead -and $wip) {
+            Pass 'ref=feature: detached HEAD на несмерженной ветке'
+        } else { Fail ('ref: status=' + $sync5.status + ' detached=' + $sync5.detached + ' head=' + $sync5.head + ' file=' + $wip + ' | ' + $sync5.output) }
+
+        $status = Invoke-RelayStep ([pscustomobject]@{ action = 'project_status'; name = 'smoke' })
+        $list = Invoke-RelayStep ([pscustomobject]@{ action = 'project_list' })
+        if ($status.status -eq 'ok' -and [string]$status.head -eq $featureHead -and $list.status -eq 'ok' -and @($list.projects).Count -eq 1) {
+            Pass ('status: ' + $status.output)
+        } else { Fail ('status/list: ' + $status.output + ' | ' + $list.output) }
+
+        $forget = Invoke-RelayStep ([pscustomobject]@{ action = 'project_forget'; name = 'smoke' })
+        $again = Invoke-RelayStep ([pscustomobject]@{ action = 'project_status'; name = 'smoke' })
+        $kept = Test-Path (Join-Path $work 'keep.txt')
+        if ($forget.status -eq 'ok' -and $again.status -eq 'error' -and $kept) { Pass 'forget: запись убрана, папка цела' }
+        else { Fail ('forget: ' + $forget.status + ' again=' + $again.status + ' kept=' + $kept) }
+    } catch {
+        Fail ('projects: ' + $_.Exception.Message)
+    } finally {
+        if ($null -eq $savedRegistry) { Remove-Item Env:RELAY_PROJECTS_FILE -ErrorAction SilentlyContinue }
+        else { $env:RELAY_PROJECTS_FILE = $savedRegistry }
+        try { Remove-Item $sandbox -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+    }
 }
 
 function Check-Cli {
@@ -664,6 +798,7 @@ try {
         Check-CoreFunctions
         Check-Update
         Check-Schema
+        Check-ProjectPlugin
     }
 
     Check-Steps
