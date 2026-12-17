@@ -224,6 +224,67 @@ def check_budget() -> list[str]:
     return out
 
 
+def check_plugins() -> list[str]:
+    """Плагин — это либо project.ps1 (контракт v1), либо plugin.json.
+
+    Дешёвая проверка: каталог без точки входа мост молча пропустит, а действие,
+    объявленное в манифесте и не разобранное в коде, — это ответ «неизвестное
+    действие» уже у человека. Ловим здесь, а не в проде.
+    """
+    out: list[str] = []
+    root = ROOT / 'plugins'
+    if not root.is_dir():
+        return out
+    for plugin_dir in sorted(p for p in root.iterdir() if p.is_dir()):
+        rel = str(plugin_dir.relative_to(ROOT)).replace('\\', '/')
+        entry = plugin_dir / 'project.ps1'
+        decl = plugin_dir / 'plugin.json'
+        if entry.is_file():
+            out += check_script_plugin(f'{rel}/project.ps1', strip_bom(read_bytes(entry)))
+        elif decl.is_file():
+            out += check_declared_plugin(rel, decl)
+        else:
+            out.append(f'{rel}: нет ни project.ps1, ни plugin.json — мост не увидит плагин')
+    return out
+
+
+def check_script_plugin(rel: str, text: str) -> list[str]:
+    out: list[str] = []
+    for fn in ('Get-RelayManifest', 'Invoke-RelayStep'):
+        if not re.search(r'function\s+' + fn + r'\b', text):
+            out.append(f'{rel}: нет {fn} — плагин не загрузится')
+    if not re.search(r'api\s*=\s*1\b', text):
+        out.append(f'{rel}: манифест без api = 1 (контракт v1)')
+    block = re.search(r'actions\s*=\s*@\(([^)]*)\)', text, re.S)
+    if not block:
+        out.append(f'{rel}: в манифесте нет списка actions')
+        return out
+    for action in re.findall(r"'([^']+)'", block.group(1)):
+        if not re.search(r"'\s*" + re.escape(action) + r"'\s*\{", text):
+            out.append(f'{rel}: действие {action} объявлено, но не разобрано')
+    return out
+
+
+def check_declared_plugin(rel: str, path: Path) -> list[str]:
+    out: list[str] = []
+    try:
+        data = json.loads(read_bytes(path).decode('utf-8-sig'))
+    except (OSError, ValueError) as exc:
+        return [f'{rel}/plugin.json: не разбирается ({exc})']
+    if data.get('api') != 1:
+        out.append(f'{rel}/plugin.json: api != 1 (контракт v1)')
+    if not isinstance(data.get('name'), str) or not data.get('name'):
+        out.append(f'{rel}/plugin.json: нет name')
+    actions = data.get('actions')
+    if not isinstance(actions, dict) or not actions:
+        out.append(f'{rel}/plugin.json: actions пустой или не объект')
+        return out
+    for action, step in actions.items():
+        if not isinstance(step, dict) or 'action' not in step:
+            out.append(f'{rel}/plugin.json: {action} — это не шаг (нет поля action)')
+    return out
+
+
 def main(argv: list[str]) -> int:
     with_syntax = '--no-syntax' not in argv
     problems: list[str] = []
@@ -258,6 +319,7 @@ def main(argv: list[str]) -> int:
     problems += check_js()
     problems += check_boundary()
     problems += check_budget()
+    problems += check_plugins()
 
     if problems:
         print(f'== проблем: {len(problems)}')
