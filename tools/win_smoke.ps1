@@ -227,8 +227,16 @@ function Check-CoreFunctions {
         if ($r.status -ne 'ok' -or $r.output -cne 'Привет') { throw $r.output }
         $r = Invoke-ExecStep @{ file = 'python'; args = @('-c', 'import sys; sys.stdout.buffer.write(bytes.fromhex("d09fd180d0b8d0b2d0b5d182"))') }
         if ($r.status -ne 'ok' -or $r.output -cne 'Привет') { throw $r.output }
+        # По таймауту шаг больше не «error»: процесс продолжает работать как
+        # фоновое задание. Проверяем именно это и отменяем, чтобы не мешать дальше.
         $r = Invoke-PythonStep @{ code = 'import time; print("Привет"); time.sleep(10)'; timeout = 2 }
-        if ($r.status -ne 'error' -or $r.output -notmatch 'Привет' -or $r.output -notmatch 'таймаут') { throw $r.output }
+        if ($r.status -ne 'timeout' -or $r.output -notmatch 'Привет' -or $r.output -notmatch 'таймаут') { throw $r.output }
+        $jobId = [string]$r.job
+        if (-not $jobId) { throw ('таймаут без id задания: ' + $r.output) }
+        $cancel = Invoke-JobStep @{ op = 'cancel'; id = $jobId }
+        if ($cancel.status -ne 'ok') { throw ('отмена после таймаута: ' + (Sub $cancel.output 200)) }
+        $after = Get-RelayJobInfo $jobId
+        if ($after.state -ne 'cancelled') { throw ('состояние после отмены: ' + [string]$after.state) }
         Pass 'python/exec: UTF-8, CP1251, stderr, exit status, validation'
     } catch { Fail ('child encoding: ' + $_.Exception.Message) }
 
