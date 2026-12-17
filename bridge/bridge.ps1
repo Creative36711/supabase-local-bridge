@@ -29,7 +29,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('setup', 'run', 'stop', 'status', 'selftest', 'update', 'plugins', 'task')]
+    [ValidateSet('setup', 'run', 'stop', 'status', 'selftest', 'update', 'auto', 'restore', 'plugins', 'task')]
     [string]$Mode = 'setup',
 
     # режим task: путь к локальному JSON с шагами (проверка без канала)
@@ -43,7 +43,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
 
-$script:RelayVersion = '0.3.0'
+$script:RelayVersion = ''   # заполняется из bridge/version.json ниже
 $script:HomeDir      = Join-Path $env:USERPROFILE 'relay'
 $script:LogDir       = Join-Path $script:HomeDir 'logs'
 $script:LogFile      = Join-Path $script:LogDir 'bridge.log'
@@ -73,6 +73,14 @@ $script:CurrentTaskId = ''
 $script:RemoteExecution = $false
 $script:CancelKey = $null
 $script:PluginContext = $null
+
+# update.ps1 подключается первым: версия кода и требуемая схема БД живут в
+# bridge/version.json, а не в константе — иначе они расходятся с репозиторием.
+. (Join-Path $PSScriptRoot 'update.ps1')
+$script:LocalInfo    = Get-RelayLocalInfo
+$script:RelayVersion = [string]$script:LocalInfo.version
+$script:SchemaNeed   = [int]$script:LocalInfo.schema
+$script:SchemaState  = $null
 
 . (Join-Path $PSScriptRoot 'hosts.ps1')
 . (Join-Path $PSScriptRoot 'child.ps1')
@@ -686,47 +694,6 @@ function Invoke-PullStep {
     return (Reply 'ok' ('отдано: ' + $name + ' (' + $bytes.Length + ' байт)'))
 }
 
-function Sync-RepoFiles {
-    <# Обновление без git: скачать архив ветки и разложить поверх. Конфиг в
-       профиле не трогается, он вне рабочей копии. #>
-    param([string]$Target)
-    $zip = Join-Path $env:TEMP ('relay-src-' + [guid]::NewGuid().ToString('N') + '.zip')
-    $tmp = Join-Path $env:TEMP ('relay-src-' + [guid]::NewGuid().ToString('N'))
-    try {
-        Invoke-WebRequest -Uri 'https://codeload.github.com/Creative36711/supabase-local-bridge/zip/refs/heads/main' `
-            -OutFile $zip -UseBasicParsing
-        Expand-Archive $zip $tmp -Force
-        $root = (Get-ChildItem $tmp -Directory | Select-Object -First 1).FullName
-        Copy-Item (Join-Path $root '*') $Target -Recurse -Force
-    } finally {
-        try { if ([IO.File]::Exists($zip)) { [IO.File]::Delete($zip) } } catch { }
-        try { if ([IO.Directory]::Exists($tmp)) { Remove-Item $tmp -Recurse -Force } } catch { }
-    }
-}
-
-function Invoke-UpdateStep {
-    param($Step)
-    $dir = $script:RepoDir
-    if ([IO.Directory]::Exists((Join-Path $dir '.git'))) {
-        $prev = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            # через cmd: git пишет прогресс в stderr, а при ErrorActionPreference=Stop
-            # PowerShell 5.1 превращает это в исключение
-            $out = & cmd.exe /c ('git -C "' + $dir + '" pull --ff-only 2>&1')
-            $code = $LASTEXITCODE
-        } finally { $ErrorActionPreference = $prev }
-        if ($code -eq 0) {
-            $text = Out-Text $out
-            $changed = ($text -notmatch 'Already up to date|Already up-to-date')
-            return (Reply 'ok' $text @{ updated = $changed })
-        }
-        Log ('git pull не удался, обновляю архивом: ' + (Out-Text $out)) 'warn'
-    }
-    try { Sync-RepoFiles -Target $dir } catch { return (Reply 'error' ('update: ' + $_.Exception.Message)) }
-    return (Reply 'ok' 'рабочая копия перезаписана архивом ветки main' @{ updated = $true })
-}
-
 # ------------------------------------------------------------------ плагины --
 function Get-PluginDirs {
     $dirs = @()
@@ -1199,8 +1166,8 @@ function Mode-Setup {
         try { $pyv = Out-Text (& python --version 2>&1) } catch { }
         Ok ('python: ' + $pyv)
     } else { Warn 'python не найден — шаги python не будут работать' }
-    if (Get-Command git -ErrorAction SilentlyContinue) { Ok 'git есть (обновление через git)' }
-    else { Dim 'git нет — обновление будет архивом' }
+    if (Get-Command git -ErrorAction SilentlyContinue) { Dim 'git есть (нужен плагинам, обновлению — нет)' }
+    else { Dim 'git нет — и не нужен: обновление всегда архивом main' }
     Ok ('рабочая копия: ' + $script:RepoDir)
 
     Remove-Legacy
@@ -1238,6 +1205,7 @@ function Mode-Setup {
     }
 
     Head '4/4 проверка'
+    $null = Show-RelaySchema -Probe -Force
     $plugins = Import-Plugins
     if (@($plugins).Count -gt 0) {
         foreach ($p in $plugins) { Ok ('плагин ' + $p.id + ': ' + $p.name + ' -> ' + (@($p.actions) -join ', ')) }
@@ -1316,6 +1284,12 @@ function Mode-Run {
             return 1
         }
 
+        # сначала схема: тогда первый же hello уносит агенту актуальные
+        # schema_db и schema_need, а не «неизвестно»
+        $schema = Show-RelaySchema -Probe
+        if (-not $schema.ok -and $schema.known -and $schema.files) {
+            Warn 'агент увидит это расхождение в meta ПК (schema_db < schema_need)'
+        }
         Send-Hello | Out-Null
         if ([IO.File]::Exists((Join-Path $script:HomeDir 'host.id'))) {
             $registration = Register-Computer
@@ -1327,7 +1301,7 @@ function Mode-Run {
 
         if (-not $script:Quiet) {
             Write-Host ''
-            Say ('  relay ' + $script:RelayVersion) 'White'
+            Say ('  relay ' + $script:RelayVersion + ' (схема ' + $script:SchemaNeed + ')') 'White'
             Say ('  ПК:      ' + $script:HostId) 'Gray'
             Say ('  канал:   ' + $ch.url) 'Gray'
             $names = @($script:Plugins | ForEach-Object { $_.id })
@@ -1519,6 +1493,11 @@ function Mode-Status {
         Ok ('канал: ' + $ch.url)
     } catch { Err ('канал не настроен: ' + $_.Exception.Message) }
 
+    $schema = Get-RelaySchemaState
+    $schemaText = Format-RelaySchemaState $schema
+    if ($schema.ok) { Ok $schemaText } elseif ($schema.known) { Warn $schemaText } else { Dim $schemaText }
+    if (-not $schema.ok -and $schema.files) { Dim ('  применить: ' + $schema.files) }
+
     if (Test-SessionAlive) {
         $s = Get-Session
         Ok ('сессия открыта, pid ' + $s.pid)
@@ -1627,15 +1606,17 @@ function Mode-Plugins {
 
 function Mode-Update {
     Head 'обновление'
-    $r = Invoke-UpdateStep @{}
-    if ($r.status -ne 'ok') { Err [string]$r.output; return 1 }
-    $changed = $false
-    if ($r.ContainsKey('updated')) { $changed = [bool]$r.updated }
-    if ($changed) { Ok 'код обновлён' } else { Dim 'уже свежий' }
-    foreach ($line in ([string]$r.output -split "`r?`n")) { if ($line.Trim()) { Dim $line } }
-    Write-Host ''
-    Dim 'запусти start.bat, чтобы работать на новой версии'
-    return 0
+    return (Show-RelayUpdate)
+}
+
+function Mode-Auto {
+    # Проверка на старте: короткая, молчаливая, никогда не мешает запуску.
+    return (Show-RelayAuto)
+}
+
+function Mode-Restore {
+    Head 'откат ядра'
+    return (Show-RelayRestore)
 }
 
 function Mode-Task {
@@ -1683,6 +1664,8 @@ try {
         'status'   { exit (Mode-Status) }
         'selftest' { exit (Mode-SelfTest) }
         'update'   { exit (Mode-Update) }
+        'auto'     { exit (Mode-Auto) }
+        'restore'  { exit (Mode-Restore) }
         'plugins'  { exit (Mode-Plugins) }
         'task'     { exit (Mode-Task) }
     }

@@ -26,6 +26,19 @@ function Get-ComputerMeta {
     if (Get-Command Get-RelayJobsSummary -ErrorAction SilentlyContinue) {
         try { $jobs = Get-RelayJobsSummary } catch { }
     }
+    # Схема БД: здесь только последний известный ответ, без сети. Агент видит
+    # расхождение (schema_db < schema_need) и понимает, что пора применить SQL.
+    # -1 значит «неизвестно» — это не то же самое, что 0 («старая схема»).
+    $schemaDb = -1
+    $schemaAt = ''
+    $schemaNeed = 0
+    if ($script:SchemaNeed) { $schemaNeed = [int]$script:SchemaNeed }
+    if (Get-Command Read-RelaySchemaCached -ErrorAction SilentlyContinue) {
+        try {
+            $cached = Read-RelaySchemaCached
+            if ($cached) { $schemaDb = [int]$cached.db; $schemaAt = [string]$cached.at }
+        } catch { }
+    }
     return @{
         machine_name = $script:MachineName
         user = [string]$env:USERNAME
@@ -38,6 +51,9 @@ function Get-ComputerMeta {
         powershell = $PSVersionTable.PSVersion.ToString()
         jobs_running = $jobs.running
         jobs = @($jobs.commands)
+        schema_need = $schemaNeed
+        schema_db = $schemaDb
+        schema_checked = $schemaAt
         protocol = 3
     }
 }

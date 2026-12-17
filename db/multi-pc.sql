@@ -3,6 +3,28 @@
 
 alter table relay_hosts add column if not exists approved boolean not null default true;
 
+-- версия схемы: единственный способ узнать, что аккаунт Supabase отстал от
+-- кода моста. Код объявляет свою в bridge/version.json (поле schema).
+create table if not exists relay_schema (
+    id         int primary key default 1 check (id = 1),
+    version    int not null,
+    applied_at timestamptz not null default now()
+);
+
+
+-- Читается мостом при setup/status: 0 = функции нет (схема старше первой),
+-- число = версия, которую этот файл (или db/channel.sql) уже применил.
+create or replace function relay_schema_version()
+returns int
+language sql stable security definer set search_path = public, extensions as $$
+    select coalesce((select version from relay_schema where id = 1), 0);
+$$;
+
+revoke all on table relay_schema from anon, authenticated;
+alter table relay_schema enable row level security;
+revoke all on function relay_schema_version() from public;
+-- Версия схемы — не данные: число не выдаёт ни задач, ни файлов, ни токенов.
+grant execute on function relay_schema_version() to anon;
 
 create or replace function relay_authorize(p_token text, p_host text)
 returns boolean
@@ -314,5 +336,11 @@ $$;
 revoke all on function relay_report(text, text, uuid, text, jsonb, text) from public;
 grant execute on function relay_report(text, text, uuid, text, jsonb, text) to anon;
 
+
+-- Отметка схемы: ставится, когда весь файл применился. 2 — версия из
+-- bridge/version.json (поле schema). Меняются только вместе.
+insert into relay_schema (id, version, applied_at)
+values (1, 2, now())
+on conflict (id) do update set version = excluded.version, applied_at = now();
 
 notify pgrst, 'reload schema';

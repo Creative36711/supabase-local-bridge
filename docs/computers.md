@@ -103,3 +103,25 @@ where task_id = '<id>' order by id;
 Проверки БД: после применения схемы в отдельной тестовой БД с ролями Supabase
 выполнить `psql -v ON_ERROR_STOP=1 -f tests/multi-pc.sql`. Тесты откатывают фикстуры;
 на рабочем проекте их запускать не требуется.
+
+## Схема БД: как увидеть, что аккаунт отстал
+
+В `meta` каждого ПК есть три поля: `schema_need` (какая схема нужна коду на этом
+ПК), `schema_db` (что ответил аккаунт Supabase) и `schema_checked` (когда
+спрашивали). `schema_db = -1` значит «неизвестно», `0` — «функции
+`relay_schema_version()` нет», то есть схема старше первой.
+
+```sql
+-- одной строкой по всем ПК: где код новее схемы
+select hostname, agent_version, meta->>'schema_need' as need, meta->>'schema_db' as db,
+       meta->>'schema_checked' as checked
+  from relay_computers order by hostname;
+
+-- что знает сам аккаунт
+select relay_schema_version();
+```
+
+Если `db < need` — применить `db/multi-pc.sql` (для совсем старой базы —
+`db/channel.sql`, затем `db/multi-pc.sql`). Оба файла идемпотентны: ПК, токены и
+задачи не теряются, повторное применение допустимо. Предупреждение в окне моста
+уходит само после следующей проверки (она идёт при `setup` и в начале сессии).
