@@ -17,8 +17,8 @@ begin
     assert has_function_privilege('anon','relay_schema_version()','execute');
     assert not has_table_privilege('anon','relay_schema','select');
     assert not has_table_privilege('anon','relay_computers','select');
-    assert not has_function_privilege('anon','relay_dispatch(jsonb,text,text,text)','execute');
-    assert not has_function_privilege('authenticated','relay_dispatch(jsonb,text,text,text)','execute');
+    assert not has_function_privilege('anon','relay_dispatch(jsonb,text,text,text,boolean)','execute');
+    assert not has_function_privilege('authenticated','relay_dispatch(jsonb,text,text,text,boolean)','execute');
     assert not has_function_privilege('anon','relay_authorize(text,text)','execute');
     assert has_function_privilege('anon','relay_register(text,text,text,text,jsonb)','execute');
     assert (relay_register(a, ta)->>'ok')::boolean;
@@ -44,12 +44,16 @@ begin
     assert relay_authorize(ta,a);
     job := relay_dispatch('[{"action":"ps","code":"hostname"}]', a, 'targeted test');
     assert job.target_host = a;
+    assert not job.continue_on_error, 'флаг задачи по умолчанию должен быть false';
     assert not exists(select 1 from relay_claim(tb,b)), 'wrong host took targeted task';
     select * into second_job from relay_claim(ta,a);
     assert second_job.id = job.id;
     assert (select state = 'busy' from relay_computers where hostname = a);
-    second_job := relay_dispatch('[{"action":"ps","code":"hostname"}]');
+    second_job := relay_dispatch('[{"action":"ps","code":"hostname"}]', null, null, null, true);
     assert second_job.target_host = b, 'dispatch must prefer idle host';
+    -- флаг читает мост; если он не доехал до строки задачи, задача остановится
+    -- на первом же сбое, хотя в steps просили обратное
+    assert second_job.continue_on_error, 'continue_on_error не доехал до задачи';
     assert relay_report(ta,a,job.id,'ok','{}',null);
     assert (select state = 'idle' from relay_computers where hostname = a);
     update relay_hosts set last_seen = now() - interval '91 seconds' where hostname = b;

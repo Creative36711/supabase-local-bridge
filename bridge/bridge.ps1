@@ -401,10 +401,13 @@ function Send-Report {
             return $ok
         } catch {
             $message = $_.Exception.Message
-            if ($Status -eq 'timeout' -and $message -match 'bad status') {
-                # Канал старее моста: relay_report там ещё не знает статус
-                # timeout. Отчёт важнее словаря — уходит error с явной пометкой,
-                # иначе задача осталась бы в claimed и её выполнили бы повторно.
+            # Канал старее моста: relay_report там ещё не знает статус timeout —
+            # либо функция отвергает его ('bad status'), либо строка падает на
+            # check-констрейнте (новый статус есть в функции, но не в таблице;
+            # живой случай 2026-12-17: именно так задача и осталась в claimed).
+            if ($Status -eq 'timeout' -and $message -match 'bad status|check constraint|status_check') {
+                # Отчёт важнее словаря — уходит error с явной пометкой, иначе
+                # задача осталась бы в claimed и её выполнили бы повторно.
                 Log ('report: канал не знает статус timeout, отправляю error') 'warn'
                 $Status = 'error'
                 $ErrorText = ('[timeout] ' + [string]$ErrorText)
@@ -415,6 +418,33 @@ function Send-Report {
         }
     }
     return $false
+}
+
+function Add-PendingReport {
+    <# Отчёт, который не ушёл, терять нельзя: задача останется в claimed, а аренду
+       продлевает heartbeat — сама она в очередь уже не вернётся. #>
+    param([string]$TaskId, [string]$Status, $Result, [string]$ErrorText)
+    if (-not $script:PendingReports) { $script:PendingReports = @() }
+    $rest = @($script:PendingReports | Where-Object { $_.task -ne $TaskId })
+    $script:PendingReports = $rest + @(@{ task = $TaskId; status = $Status; result = $Result; error = $ErrorText; tries = 0 })
+}
+
+function Send-PendingReports {
+    <# Повтор — на круге heartbeat: Send-Report сам делает попытки с паузой, и на
+       каждом опросе очереди он мешал бы забирать задачи. #>
+    $items = @($script:PendingReports)
+    if ($items.Count -eq 0) { return }
+    $left = @()
+    foreach ($item in $items) {
+        if (Send-Report -TaskId $item.task -Status $item.status -Result $item.result -ErrorText $item.error) {
+            Log ('report retry ok ' + $item.task) 'info'
+            Dim ('отчёт ' + ([string]$item.task).Substring(0, 8) + ' ушёл повторно')
+            continue
+        }
+        $item.tries = [int]$item.tries + 1
+        if ($item.tries -lt 240) { $left += $item } else { Err ('отчёт ' + $item.task + ' не ушёл за 240 попыток') }
+    }
+    $script:PendingReports = $left
 }
 
 # ------------------------------------------------------------------ ответ ----
@@ -1350,6 +1380,7 @@ function Mode-Run {
                         break
                     }
                     $lastHello = Get-Date
+                    Send-PendingReports
                 } catch {
                     Warn ('канал недоступен: ' + $_.Exception.Message)
                     Log ('hello: ' + $_.Exception.Message) 'warn'
@@ -1406,7 +1437,12 @@ function Mode-Run {
                     }
                 }
                 $sent = Send-Report -TaskId $id -Status $status -Result $result -ErrorText $errorText
-                if (-not $sent) { Err ('результат задачи ' + $id + ' не ушёл на сервер') }
+                if (-not $sent) {
+                    # Молча терять нельзя: без отчёта задача навсегда остаётся
+                    # claimed, а heartbeat продлевает её аренду.
+                    Add-PendingReport -TaskId $id -Status $status -Result $result -ErrorText $errorText
+                    Err ('результат задачи ' + $id + ' не ушёл — повторю на следующем круге')
+                }
                 else {
                     $word = 'готово'
                     if ($status -eq 'error') { $word = 'ошибка' }
