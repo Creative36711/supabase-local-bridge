@@ -3,6 +3,11 @@
 
 alter table relay_hosts add column if not exists approved boolean not null default true;
 
+-- continue_on_error описан в docs/usage.md и читается мостом, но колонки в старой
+-- схеме не было: флаг до ПК не доезжал, и задача всегда останавливалась на первом
+-- сбое. Колонка добавляется, данные задач не трогаются.
+alter table relay_tasks add column if not exists continue_on_error boolean not null default false;
+
 -- версия схемы: единственный способ узнать, что аккаунт Supabase отстал от
 -- кода моста. Код объявляет свою в bridge/version.json (поле schema).
 create table if not exists relay_schema (
@@ -264,9 +269,13 @@ grant select on relay_computers to service_role;
 
 -- Явный выбор агента имеет приоритет. Без него — наименее занятый доступный ПК.
 -- Сохраняем target_host: исчезновение ПК не переносит локальную работу на другой.
+-- Старая четырёхаргументная версия осталась бы рядом с новой: две функции с
+-- одним именем, и вызов с четырьмя аргументами уходил бы в прежнюю, без флага.
+drop function if exists relay_dispatch(jsonb,text,text,text);
+
 create or replace function relay_dispatch(
     p_steps jsonb, p_host text default null, p_title text default null,
-    p_created_by text default null
+    p_created_by text default null, p_continue_on_error boolean default false
 ) returns relay_tasks
 language plpgsql security definer set search_path = public, extensions as $$
 declare
@@ -287,13 +296,14 @@ begin
     if chosen is null then
         raise exception 'no available computer (requested: %)', coalesce(p_host, 'any');
     end if;
-    insert into relay_tasks (target_host, title, steps, created_by)
-    values (chosen, p_title, p_steps, p_created_by) returning * into job;
+    insert into relay_tasks (target_host, title, steps, created_by, continue_on_error)
+    values (chosen, p_title, p_steps, p_created_by, coalesce(p_continue_on_error, false))
+    returning * into job;
     return job;
 end;
 $$;
-revoke all on function relay_dispatch(jsonb,text,text,text) from public, anon, authenticated;
-grant execute on function relay_dispatch(jsonb,text,text,text) to service_role;
+revoke all on function relay_dispatch(jsonb,text,text,text,boolean) from public, anon, authenticated;
+grant execute on function relay_dispatch(jsonb,text,text,text,boolean) to service_role;
 
 
 -- Статус 'timeout' (шаг не уложился в ожидание, но продолжает работать
@@ -337,10 +347,10 @@ revoke all on function relay_report(text, text, uuid, text, jsonb, text) from pu
 grant execute on function relay_report(text, text, uuid, text, jsonb, text) to anon;
 
 
--- Отметка схемы: ставится, когда весь файл применился. 2 — версия из
+-- Отметка схемы: ставится, когда весь файл применился. 3 — версия из
 -- bridge/version.json (поле schema). Меняются только вместе.
 insert into relay_schema (id, version, applied_at)
-values (1, 2, now())
+values (1, 3, now())
 on conflict (id) do update set version = excluded.version, applied_at = now();
 
 notify pgrst, 'reload schema';

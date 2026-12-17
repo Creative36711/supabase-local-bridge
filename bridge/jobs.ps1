@@ -760,14 +760,17 @@ function Get-RelayJobInfo {
     }
 
     $startedText = [string](Get-RelayJobField $meta 'started' '')
-    $startedAt = Get-Date
+    # Считаем в UTC. 'started' пишется как UTC с 'Z', а Get-Date даёт местное
+    # время: на машине UTC+3 задание, начатое секунду назад, показывало
+    # «прошло 3h 00m», и по этому числу нельзя было решить, живо ли оно.
+    $startedAt = [datetime]::UtcNow
     if ($startedText) {
         try { $startedAt = [datetime]::Parse($startedText, $null, [Globalization.DateTimeStyles]::RoundtripKind) } catch { }
     }
     $finishedText = [string](Get-RelayJobField $meta 'finished' '')
-    $endAt = Get-Date
+    $endAt = [datetime]::UtcNow
     if ($finishedText) {
-        try { $endAt = [datetime]::Parse($finishedText, $null, [Globalization.DateTimeStyles]::RoundtripKind) } catch { $endAt = Get-Date }
+        try { $endAt = [datetime]::Parse($finishedText, $null, [Globalization.DateTimeStyles]::RoundtripKind) } catch { $endAt = [datetime]::UtcNow }
     }
     $elapsed = 0.0
     try { $elapsed = ($endAt - $startedAt).TotalSeconds } catch { }

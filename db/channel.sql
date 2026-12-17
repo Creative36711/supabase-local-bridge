@@ -73,6 +73,9 @@ create table if not exists relay_tasks (
     kind        text,                                  -- свободная метка: probe, build, ...
     title       text,
     steps       jsonb not null default '[]'::jsonb,
+    -- continue_on_error: не останавливаться на первом сбое. Лежит в строке
+    -- задачи, а не в steps: это свойство задачи, и мост читает его до шагов.
+    continue_on_error boolean not null default false,
     target_host text,                                  -- null = любой ПК
     status      text not null default 'queued'
                 -- timeout: шаг не получил результата за отведённое время, но
@@ -554,7 +557,7 @@ grant select on relay_computers to service_role;
 -- Сохраняем target_host: исчезновение ПК не переносит локальную работу на другой.
 create or replace function relay_dispatch(
     p_steps jsonb, p_host text default null, p_title text default null,
-    p_created_by text default null
+    p_created_by text default null, p_continue_on_error boolean default false
 ) returns relay_tasks
 language plpgsql security definer set search_path = public, extensions as $$
 declare
@@ -575,22 +578,23 @@ begin
     if chosen is null then
         raise exception 'no available computer (requested: %)', coalesce(p_host, 'any');
     end if;
-    insert into relay_tasks (target_host, title, steps, created_by)
-    values (chosen, p_title, p_steps, p_created_by) returning * into job;
+    insert into relay_tasks (target_host, title, steps, created_by, continue_on_error)
+    values (chosen, p_title, p_steps, p_created_by, coalesce(p_continue_on_error, false))
+    returning * into job;
     return job;
 end;
 $$;
-revoke all on function relay_dispatch(jsonb,text,text,text) from public, anon, authenticated;
-grant execute on function relay_dispatch(jsonb,text,text,text) to service_role;
+revoke all on function relay_dispatch(jsonb,text,text,text,boolean) from public, anon, authenticated;
+grant execute on function relay_dispatch(jsonb,text,text,text,boolean) to service_role;
 
 -- ============================================================================
 -- Отметка схемы. Ставится последней строкой файла: если применить его
 -- наполовину (обрыв, ошибка), версия останется прежней, и мост об этом скажет,
 -- вместо того чтобы молча работать на полусхеме.
--- 2 — версия из bridge/version.json (поле schema). Меняются только вместе.
+-- 3 — версия из bridge/version.json (поле schema). Меняются только вместе.
 -- ============================================================================
 insert into relay_schema (id, version, applied_at)
-values (1, 2, now())
+values (1, 3, now())
 on conflict (id) do update set version = excluded.version, applied_at = now();
 
 notify pgrst, 'reload schema';

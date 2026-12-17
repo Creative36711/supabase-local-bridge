@@ -101,6 +101,9 @@ Supabase аккаунт/проект пользователя, а не жёст�
   забери результат. PDF, если нужен текст, — Drive + `read_file_text`.
 - `drive-put` печатает `sha256`/`md5`/размер: `drive=?` значит «финал есть, id не
   пришёл», а не «файла нет».
+- файлы в шаге `ps` читайте как UTF-8: `Get-Content <файл> -Encoding UTF8` или
+  `[IO.File]::ReadAllText(...)`. PowerShell 5.1 без BOM читает в кодовой странице
+  системы и молча отдаёт мусор вместо кириллицы.
 - папка `Arena/relay-shots` есть только в подключённом аккаунте, у нового
   человека её нет: перед первой загрузкой найди её `search_files`, при отсутствии
   создай `create_file` с `mime_type: application/vnd.google-apps.folder` (`Arena`,
