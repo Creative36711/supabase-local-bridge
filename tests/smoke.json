@@ -41,6 +41,13 @@
       "encoding": "1251"
     },
     {
+      "_note": "BOM обязателен для .ps1: 5.1 читает файл без BOM в системной кодовой странице и падает на кириллице.",
+      "action": "file",
+      "path": "tests/tmp/bom.txt",
+      "content": "привет с BOM",
+      "encoding": "utf8bom"
+    },
+    {
       "action": "ps",
       "code": "$p = Join-Path $RelayRoot 'tests/tmp/out.txt'; [IO.File]::ReadAllText($p, [Text.Encoding]::UTF8)"
     },
