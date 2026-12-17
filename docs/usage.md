@@ -297,6 +297,13 @@ select name, body from relay_uploads order by id desc limit 5;
 передаётся пятым аргументом: `select relay_dispatch(steps, 'DESKTOP-1', 'название',
 'agent:arena', true);`.
 
+`relay_tasks.claimed_at` — это не время старта, а **аренда**: её продлевает и
+heartbeat, и каждый шаг задачи (иначе упавший мост держал бы задачу вечно, а
+`relay_claim` возвращает в очередь всё старше 10 минут). Поэтому длительность
+задачи по `finished_at - claimed_at` не считается: у задачи на 72 секунды эти два
+поля могут стоять в одной секунде. Начало — `created_at`, ход — `relay_steps`,
+итог — `finished_at`.
+
 Для обнаружения и выбора нескольких ПК см. [computers.md](computers.md).
 Новая установка должна быть подтверждена агентом.
 
