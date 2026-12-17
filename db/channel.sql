@@ -121,6 +121,14 @@ create table if not exists relay_uploads (
 );
 create index if not exists relay_uploads_task_idx on relay_uploads (task_id);
 
+-- версия схемы: единственный способ узнать, что аккаунт Supabase отстал от
+-- кода моста. Код объявляет свою в bridge/version.json (поле schema).
+create table if not exists relay_schema (
+    id         int primary key default 1 check (id = 1),
+    version    int not null,
+    applied_at timestamptz not null default now()
+);
+
 -- ------------------------------------------------------------ внутреннее ----
 create or replace function relay_authorize(p_token text, p_host text)
 returns boolean
@@ -393,6 +401,15 @@ begin
 end;
 $$;
 
+-- ------------------------------------------------------------- схема --------
+-- Читается мостом при setup/status: 0 = функции нет (схема старше первой),
+-- число = версия, которую этот файл (или db/multi-pc.sql) уже применил.
+create or replace function relay_schema_version()
+returns int
+language sql stable security definer set search_path = public, extensions as $$
+    select coalesce((select version from relay_schema where id = 1), 0);
+$$;
+
 -- ------------------------------------------------------------ права доступа --
 -- Таблицы: закрыты полностью. anon не читает и не пишет ничего.
 alter table relay_hosts         enable row level security;
@@ -402,6 +419,7 @@ alter table relay_tasks         enable row level security;
 alter table relay_steps         enable row level security;
 alter table relay_blobs         enable row level security;
 alter table relay_uploads       enable row level security;
+alter table relay_schema        enable row level security;
 
 revoke all on table relay_hosts        from anon, authenticated;
 revoke all on table relay_host_tokens  from anon, authenticated;
@@ -410,6 +428,7 @@ revoke all on table relay_tasks        from anon, authenticated;
 revoke all on table relay_steps        from anon, authenticated;
 revoke all on table relay_blobs        from anon, authenticated;
 revoke all on table relay_uploads      from anon, authenticated;
+revoke all on table relay_schema       from anon, authenticated;
 revoke all on sequence relay_steps_id_seq   from anon, authenticated;
 revoke all on sequence relay_uploads_id_seq from anon, authenticated;
 
@@ -429,6 +448,7 @@ revoke all on function relay_step(text, text, uuid, text, text, text, int) from 
 revoke all on function relay_report(text, text, uuid, text, jsonb, text) from public;
 revoke all on function relay_blob_get(text, text, text) from public;
 revoke all on function relay_upload_put(text, text, uuid, text, text) from public;
+revoke all on function relay_schema_version() from public;
 
 grant execute on function relay_enroll(text, text, text, text, text, jsonb) to anon;
 grant execute on function relay_hello(text, text, text, text, jsonb) to anon;
@@ -438,6 +458,8 @@ grant execute on function relay_step(text, text, uuid, text, text, text, int) to
 grant execute on function relay_report(text, text, uuid, text, jsonb, text) to anon;
 grant execute on function relay_blob_get(text, text, text) to anon;
 grant execute on function relay_upload_put(text, text, uuid, text, text) to anon;
+-- Версия схемы — не данные: число не выдаёт ни задач, ни файлов, ни токенов.
+grant execute on function relay_schema_version() to anon;
 
 -- ============================================================================
 -- Операции (делаются из песочницы через коннектор, service role)
@@ -560,3 +582,15 @@ end;
 $$;
 revoke all on function relay_dispatch(jsonb,text,text,text) from public, anon, authenticated;
 grant execute on function relay_dispatch(jsonb,text,text,text) to service_role;
+
+-- ============================================================================
+-- Отметка схемы. Ставится последней строкой файла: если применить его
+-- наполовину (обрыв, ошибка), версия останется прежней, и мост об этом скажет,
+-- вместо того чтобы молча работать на полусхеме.
+-- 2 — версия из bridge/version.json (поле schema). Меняются только вместе.
+-- ============================================================================
+insert into relay_schema (id, version, applied_at)
+values (1, 2, now())
+on conflict (id) do update set version = excluded.version, applied_at = now();
+
+notify pgrst, 'reload schema';

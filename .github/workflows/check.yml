@@ -93,3 +93,10 @@ jobs:
           psql -v ON_ERROR_STOP=1 -f db/multi-pc.sql
           psql -v ON_ERROR_STOP=1 -f db/multi-pc.sql
           psql -v ON_ERROR_STOP=1 -f tests/multi-pc.sql
+      # уборка — разовый файл, но он должен применяться к живой схеме и быть
+      # повторяемым: иначе агент однажды запустит его и получит синтаксическую ошибку
+      - name: Cleanup file applies twice
+        run: |
+          psql -v ON_ERROR_STOP=1 -f db/cleanup.sql
+          psql -v ON_ERROR_STOP=1 -f db/cleanup.sql
+          psql -v ON_ERROR_STOP=1 -f tests/multi-pc.sql

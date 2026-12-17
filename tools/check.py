@@ -48,6 +48,10 @@ LINE_BUDGET = {  # файл -> максимум строк кода
     # выводом в файлы + Windows Job Object). C# живёт строкой, потому что
     # собирается Add-Type при первом задании, а не отдельной сборкой.
     'bridge/jobs.ps1': 1300,
+    # Обновление и сверка схемы БД вынесены из ядра по тому же правилу: сравнение
+    # версий, чистка исчезнувших файлов, откат ядра и проверка relay_schema_version
+    # проверяются без сети (win_smoke), поэтому живут отдельным файлом.
+    'bridge/update.ps1': 540,
 }
 
 
@@ -177,6 +181,35 @@ def check_boundary() -> list[str]:
     return out
 
 
+def check_version() -> list[str]:
+    """bridge/version.json — единственное место, где объявлены версия и схема.
+
+    Версия уже один раз жила константой в bridge.ps1, и по ней нельзя было
+    отличить ПК с новой логикой от ПК без неё. Поэтому проверка не даёт вернуть
+    константу обратно.
+    """
+    path = ROOT / 'bridge' / 'version.json'
+    if not path.exists():
+        return ['нет bridge/version.json: версия и номер схемы объявляются только там']
+    try:
+        doc = json.loads(strip_bom(read_bytes(path)))
+    except json.JSONDecodeError as exc:
+        return [f'bridge/version.json не разбирается: {exc}']
+    out = []
+    if not re.fullmatch(r'\d+\.\d+\.\d+', str(doc.get('version', ''))):
+        out.append('bridge/version.json: version должен быть вида 1.2.3 (иначе не сравнить)')
+    schema = doc.get('schema')
+    if not isinstance(schema, int) or schema < 1:
+        out.append('bridge/version.json: schema должен быть целым числом >= 1')
+    if not doc.get('released'):
+        out.append('bridge/version.json: нет поля released')
+    for name in ('bridge/bridge.ps1', 'bridge/update.ps1', 'bridge/hosts.ps1'):
+        text = strip_bom(read_bytes(ROOT / name))
+        if re.search(r"RelayVersion\s*=\s*'\d", text):
+            out.append(f'{name}: версия записана в коде, а не в version.json')
+    return out
+
+
 def check_budget() -> list[str]:
     out = []
     for name, limit in LINE_BUDGET.items():
@@ -221,6 +254,7 @@ def main(argv: list[str]) -> int:
                 problems.append(f'{rel}:{i}: не-ASCII в .bat ({line.strip()[:40]})')
 
     problems += check_channel_config()
+    problems += check_version()
     problems += check_js()
     problems += check_boundary()
     problems += check_budget()

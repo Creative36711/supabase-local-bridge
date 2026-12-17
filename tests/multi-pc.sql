@@ -11,6 +11,11 @@ declare
     other relay_tasks;
     reply jsonb;
 begin
+    -- схема: номер версии обязателен для файла и читается кем угодно (это число),
+    -- а сама таблица закрыта
+    assert relay_schema_version() >= 2, 'schema version not stamped';
+    assert has_function_privilege('anon','relay_schema_version()','execute');
+    assert not has_table_privilege('anon','relay_schema','select');
     assert not has_table_privilege('anon','relay_computers','select');
     assert not has_function_privilege('anon','relay_dispatch(jsonb,text,text,text)','execute');
     assert not has_function_privilege('authenticated','relay_dispatch(jsonb,text,text,text)','execute');

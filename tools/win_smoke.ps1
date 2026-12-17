@@ -148,6 +148,8 @@ function Check-Computers {
         $inventory = Get-ComputerMeta
         if ($inventory.actions -contains 'ps' -and $inventory.root -eq $script:RepoDir) { Pass 'инвентаризация возможностей' }
         else { Fail 'неполная инвентаризация' }
+        if ($inventory.schema_need -ge 1 -and $null -ne $inventory.schema_db) { Pass ('инвентаризация: схема БД ' + $inventory.schema_db + ' из ' + $inventory.schema_need) }
+        else { Fail 'в meta ПК нет schema_need/schema_db' }
     } catch { Fail ('computers: ' + $_.Exception.Message) }
     finally {
         $script:HostId = $originalName
@@ -470,6 +472,117 @@ function Check-Jobs {
     } catch { Fail ('jobs: ' + $_.Exception.Message) }
 }
 
+function Check-Update {
+    Section 'обновление: версия, чистка, откат (без сети)'
+    try {
+        $info = Get-RelayLocalInfo
+        if ($info.ok -and $info.version -match '^\d+\.\d+\.\d+$' -and $info.schema -ge 1) {
+            Pass ('version.json: ' + $info.version + ', схема ' + $info.schema)
+        } else { Fail ('version.json не прочитан: ' + $info.version + ' / ' + $info.schema) }
+    } catch { Fail ('version.json: ' + $_.Exception.Message) }
+
+    try {
+        $newer = Compare-RelayVersion '0.4.0' '0.3.9'
+        $older = Compare-RelayVersion '0.3.9' '0.4.0'
+        $same = Compare-RelayVersion '0.4.0' '0.4.0'
+        $broken = Compare-RelayVersion 'oops' '0.1.0'
+        if ($newer -and -not $older -and -not $same -and -not $broken) { Pass 'сравнение версий' }
+        else { Fail ('сравнение версий: newer=' + $newer + ' older=' + $older + ' same=' + $same + ' broken=' + $broken) }
+    } catch { Fail ('сравнение версий: ' + $_.Exception.Message) }
+
+    try {
+        $ours = (Test-RelayManagedPath 'bridge\jobs.ps1') -and (Test-RelayManagedPath 'start.bat') -and (Test-RelayManagedPath 'docs\jobs.md')
+        $theirs = (Test-RelayManagedPath 'work\job.json') -or (Test-RelayManagedPath 'local\mine.ps1') -or
+                  (Test-RelayManagedPath '.git\config') -or (Test-RelayManagedPath 'shots\page.png') -or
+                  (Test-RelayManagedPath 'tests\tmp\a.json') -or (Test-RelayManagedPath 'notes.txt')
+        if ($ours -and -not $theirs) { Pass 'правило чистки: код да, работа и профиль нет' }
+        else { Fail ('правило чистки: ours=' + $ours + ' theirs=' + $theirs) }
+    } catch { Fail ('правило чистки: ' + $_.Exception.Message) }
+
+    # настоящая синхронизация: исчезнувшее из репозитория удаляется, чужое живёт
+    $sandbox = Join-Path $script:TmpRoot ('upd-' + [guid]::NewGuid().ToString('N'))
+    try {
+        $from = Join-Path $sandbox 'src'
+        $into = Join-Path $sandbox 'dst'
+        foreach ($rel in @('bridge\bridge.ps1', 'bridge\update.ps1', 'bridge\jobs.ps1', 'bridge\version.json', 'docs\new.md', 'start.bat')) {
+            $path = Join-Path $from $rel
+            New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
+            Set-Content -Path $path -Value 'same' -Encoding ASCII
+        }
+        foreach ($rel in @('bridge\bridge.ps1', 'bridge\stale.ps1', 'docs\gone.md', 'work\job.json', 'local\mine.ps1', 'notes.txt')) {
+            $path = Join-Path $into $rel
+            New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
+            Set-Content -Path $path -Value 'same' -Encoding ASCII
+        }
+        $plan = Sync-RelayCopy -Source $from -Target $into
+        if (@($plan.removed).Count -eq 2 -and @($plan.added).Count -eq 5) { Pass ('план обновления: +' + @($plan.added).Count + ' -' + @($plan.removed).Count) }
+        else { Fail ('план обновления: added=' + (@($plan.added) -join ',') + ' removed=' + (@($plan.removed) -join ',')) }
+
+        $done = Sync-RelayCopy -Source $from -Target $into -Apply
+        $keptWork = Test-Path (Join-Path $into 'work\job.json')
+        $keptMine = Test-Path (Join-Path $into 'local\mine.ps1')
+        $keptNote = Test-Path (Join-Path $into 'notes.txt')
+        $goneStale = -not (Test-Path (Join-Path $into 'bridge\stale.ps1'))
+        $goneDocs = -not (Test-Path (Join-Path $into 'docs\gone.md'))
+        $newDoc = Test-Path (Join-Path $into 'docs\new.md')
+        if ($done.ok -and $keptWork -and $keptMine -and $keptNote -and $goneStale -and $goneDocs -and $newDoc) {
+            Pass 'синхронизация: лишнее удалено, чужое сохранено'
+        } else {
+            Fail ('синхронизация: ok=' + $done.ok + ' work=' + $keptWork + ' local=' + $keptMine + ' notes=' + $keptNote +
+                  ' stale=' + $goneStale + ' docs=' + $goneDocs + ' new=' + $newDoc + ' err=' + $done.error)
+        }
+
+        $broken = Sync-RelayCopy -Source (Join-Path $sandbox 'nowhere') -Target $into
+        if (-not $broken.ok -and $broken.error) { Pass 'битый архив не применяется' }
+        else { Fail 'битый архив принят за хороший' }
+    } catch { Fail ('синхронизация: ' + $_.Exception.Message) }
+    finally { try { Remove-Item $sandbox -Recurse -Force } catch { } }
+
+    try {
+        $backup = Backup-RelayCore
+        $restored = Restore-RelayCore
+        if ($backup -and $restored.ok -and $restored.version) { Pass ('откат ядра: ' + $restored.version) }
+        else { Fail ('откат ядра: backup=' + $backup + ' ok=' + $restored.ok + ' err=' + $restored.error) }
+    } catch { Fail ('откат ядра: ' + $_.Exception.Message) }
+
+    $startBat = Join-Path $RepoRoot 'start.bat'
+    if (Test-Path $startBat) {
+        $bat = [IO.File]::ReadAllText($startBat)
+        if ($bat -match 'bridge\\bridge\.ps1" auto' -and $bat -match ':repair' -and $bat -match ' restore') {
+            Pass 'start.bat: проверяет обновление и умеет откат'
+        } else { Fail 'start.bat не проверяет обновление или не умеет откат' }
+    } else { Fail 'нет start.bat' }
+}
+
+function Check-Schema {
+    Section 'схема БД (без сети)'
+    try {
+        $oldest = @{ db = 0; need = 2; known = $true; ok = $false; files = 'db/channel.sql, затем db/multi-pc.sql'; note = ''; at = '' }
+        $text = Format-RelaySchemaState $oldest
+        if ($text -match 'db/channel.sql' -and $text -match 'из 2') { Pass ('схемы нет: ' + $text) }
+        else { Fail ('схемы нет: ' + $text) }
+
+        $behind = @{ db = 1; need = 2; known = $true; ok = $false; files = 'db/multi-pc.sql'; note = ''; at = '' }
+        $text = Format-RelaySchemaState $behind
+        if ($text -match 'db/multi-pc.sql' -and $text -match 'из 2') { Pass ('схема отстала: ' + $text) }
+        else { Fail ('схема отстала: ' + $text) }
+
+        $fresh = @{ db = 2; need = 2; known = $true; ok = $true; files = ''; note = ''; at = '' }
+        $text = Format-RelaySchemaState $fresh
+        if ($text -match 'совпадает') { Pass ('схема совпадает: ' + $text) }
+        else { Fail ('схема совпадает: ' + $text) }
+
+        $unknown = @{ db = -1; need = 2; known = $false; ok = $false; files = ''; note = 'нет сети'; at = '' }
+        $text = Format-RelaySchemaState $unknown
+        if ($text -match 'не проверена' -and $text -match 'нет сети') { Pass ('неизвестность не выдаётся за ответ: ' + $text) }
+        else { Fail ('неизвестность выдана за ответ: ' + $text) }
+
+        $state = Get-RelaySchemaState
+        if ($state.need -ge 1 -and -not $state.ok) { Pass ('нужная схема известна: ' + $state.need) }
+        else { Fail ('нужная схема не определена: ' + $state.need) }
+    } catch { Fail ('схема: ' + $_.Exception.Message) }
+}
+
 function Check-Cli {
     Section 'CLI'
     foreach ($mode in @('plugins', 'status', 'stop')) {
@@ -519,6 +632,10 @@ $script:Channel = $null
 $script:Stop = $false
 $script:RemoteExecution = $false
 $script:RelayVersion = 'smoke'
+$script:SchemaNeed = 2
+$script:SchemaState = $null
+$script:LocalInfo = @{ version = 'smoke'; schema = 2; released = ''; ok = $false }
+$env:RELAY_UPDATE = '0'
 $script:Code = 1
 
 try {
@@ -539,11 +656,14 @@ try {
             try { . ([scriptblock]::Create($def.Extent.Text)) }
             catch { Fail ('не загрузилась функция {0}: {1}' -f $def.Name, $_.Exception.Message) }
         }
+        . (Join-Path $RepoRoot 'bridge/update.ps1')
         . (Join-Path $RepoRoot 'bridge/hosts.ps1')
         . (Join-Path $RepoRoot 'bridge/child.ps1')
         . (Join-Path $RepoRoot 'bridge/jobs.ps1')
         Check-Computers
         Check-CoreFunctions
+        Check-Update
+        Check-Schema
     }
 
     Check-Steps
