@@ -10,7 +10,7 @@
     Что проверяется:
       1. разбор файлов настоящим парсером PowerShell 5.1 (не tree-sitter);
       2. .bat: без BOM, CRLF, первая строка @echo off, только ASCII;
-      3. функции ядра напрямую (dot-source из AST): Reply, Write-Text -Hidden,
+      3. функции ядра напрямую (dot-source из AST): Reply, Write-Text -Hidden, Send-PendingReports,
          Get-MapEntries, Expand-Placeholders, Quote-Arg, Out-Text, Invoke-Child,
          задания: таймаут -> статус/логи/ожидание/отмена;
       4. сквозной прогон шагов через CLI: ps, python, exec, file (utf8, utf8bom, 1251),
@@ -175,6 +175,15 @@ function Check-CoreFunctions {
         Write-Text -Path $f -Text 'второй' -Hidden
         if ((Read-Text $f) -eq 'второй') { Pass 'скрытый файл: перезапись' } else { Fail 'скрытый файл: перезапись не сработала' }
     } catch { Fail ('скрытый файл: ' + $_.Exception.Message) }
+
+    try {
+        # @($null) — это массив из одного $null, а не пустой: именно на этом живой
+        # мост падал каждый круг («не удается найти свойство tries»), и ошибка
+        # выглядела как «канал недоступен».
+        $script:PendingReports = $null
+        Send-PendingReports
+        Pass 'повтор отчётов: пустой список не падает'
+    } catch { Fail ('повтор отчётов: ' + $_.Exception.Message) }
 
     try {
         $fromHash = @(Get-MapEntries @{ a = 1; b = 2 }) | Sort-Object { $_.name }
