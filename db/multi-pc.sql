@@ -274,4 +274,45 @@ revoke all on function relay_dispatch(jsonb,text,text,text) from public, anon, a
 grant execute on function relay_dispatch(jsonb,text,text,text) to service_role;
 
 
+-- Статус 'timeout' (шаг не уложился в ожидание, но продолжает работать
+-- фоновым заданием). Констрейнт пересоздаётся идемпотентно: повторное
+-- применение файла не должно падать.
+alter table relay_tasks drop constraint if exists relay_tasks_status_check;
+alter table relay_tasks add constraint relay_tasks_status_check
+    check (status in ('queued','claimed','ok','error','rejected','cancelled','timeout'));
+
+-- relay_report должен принимать этот статус, иначе мост не сможет отчитаться
+-- и задача осталась бы в claimed до повторного выполнения.
+create or replace function relay_report(
+    p_token  text,
+    p_host   text,
+    p_task   uuid,
+    p_status text,
+    p_result jsonb default '{}'::jsonb,
+    p_error  text default null
+) returns boolean
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+    if not relay_authorize(p_token, p_host) then return false; end if;
+    -- timeout: задача завершилась без результата, потому что шаг продолжает
+    -- работать фоновым заданием. Это не «error» и не «ok».
+    if p_status not in ('ok', 'error', 'rejected', 'timeout') then
+        raise exception 'bad status %', p_status using errcode = 'P0001';
+    end if;
+    update relay_tasks set
+        status = p_status,
+        finished_at = now(),
+        result = coalesce(p_result, '{}'::jsonb),
+        error = p_error
+     where id = p_task
+       and status = 'claimed'
+       and claimed_by = p_host;
+    return found;
+end;
+$$;
+
+revoke all on function relay_report(text, text, uuid, text, jsonb, text) from public;
+grant execute on function relay_report(text, text, uuid, text, jsonb, text) to anon;
+
+
 notify pgrst, 'reload schema';

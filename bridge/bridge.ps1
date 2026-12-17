@@ -15,6 +15,7 @@
       file      записать файл на ПК (из канала или из текста шага)
       pull      отдать файл с ПК в канал
       update    обновить код моста и перезапуститься
+      job       управлять фоновым заданием (status/logs/wait/cancel/list)
 
     Сессия, а не служба: мост живёт, только пока открыто это окно. Закрыл окно
     или Ctrl+C — задачи больше не берутся. Ничего не стартует при входе в
@@ -42,7 +43,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
 
-$script:RelayVersion = '0.2.0'
+$script:RelayVersion = '0.3.0'
 $script:HomeDir      = Join-Path $env:USERPROFILE 'relay'
 $script:LogDir       = Join-Path $script:HomeDir 'logs'
 $script:LogFile      = Join-Path $script:LogDir 'bridge.log'
@@ -75,6 +76,7 @@ $script:PluginContext = $null
 
 . (Join-Path $PSScriptRoot 'hosts.ps1')
 . (Join-Path $PSScriptRoot 'child.ps1')
+. (Join-Path $PSScriptRoot 'jobs.ps1')
 
 # ---------------------------------------------------------------- console ----
 function Say {
@@ -195,6 +197,23 @@ function Test-Elevated {
 }
 
 # ----------------------------------------------------------------- канал -----
+function ConvertTo-ChannelUrl {
+    <# Панель Supabase отдаёт URL с хвостом /rest/v1/ — его отбрасываем: мост сам
+       добавляет /rest/v1/rpc/<fn>. Пользователь копирует адрес из панели и не
+       обязан знать, что именно нужно мосту. #>
+    param([string]$Address)
+    $text = ([string]$Address).Trim()
+    if (-not $text) { return '' }
+    $text = $text.Trim('"')
+    $text = $text.Trim("'")
+    $text = $text -replace '/+$', ''
+    $text = $text -replace '(?i)/rest/v1$', ''
+    $text = $text -replace '(?i)/rest$', ''
+    $text = $text -replace '/+$', ''
+    if ($text -notmatch '(?i)^https://[a-z0-9-]+\.supabase\.co$') { return '' }
+    return $text
+}
+
 function Get-Channel {
     <# Настройки принадлежат пользователю и живут вне репозитория. Публичный
        publishable key даёт только разрешённые RPC; service_role здесь запрещён. #>
@@ -203,8 +222,12 @@ function Get-Channel {
     if (-not $doc -or -not $doc.channel_url -or -not $doc.channel_key) {
         throw 'не настроен Supabase: запусти start.bat и укажи URL и publishable key проекта personal'
     }
+    $url = ConvertTo-ChannelUrl ([string]$doc.channel_url)
+    if (-not $url) {
+        throw ('в config.json неверный channel_url: нужен https://<project-ref>.supabase.co, а не ' + [string]$doc.channel_url)
+    }
     $script:Channel = @{
-        url         = ([string]$doc.channel_url).TrimEnd('/')
+        url         = $url
         key         = [string]$doc.channel_key
         enroll_code = ''
     }
@@ -220,9 +243,14 @@ function Set-ChannelConfig {
     Head 'Настройка своего Supabase проекта personal'
     Say '  В Supabase открой Project Settings -> API и скопируй Project URL'
     Say '  и publishable key (sb_publishable_...). Не используй secret/service_role.'
-    $url = (Read-Host '  Project URL').Trim().TrimEnd('/')
-    if ($url -notmatch '^https://[a-z0-9-]+\.supabase\.co$') {
-        throw 'ожидался URL вида https://<project-ref>.supabase.co'
+    Say '  Адрес можно вставлять как есть: хвост /rest/v1/ отбрасывается автоматически.'
+    $typed = (Read-Host '  Project URL').Trim()
+    $url = ConvertTo-ChannelUrl $typed
+    if (-not $url) {
+        throw 'ожидался URL вида https://<project-ref>.supabase.co (адрес с /rest/v1/ тоже подходит)'
+    }
+    if ($url -ne $typed.TrimEnd('/')) {
+        Dim ('  использован адрес ' + $url + ': /rest/v1 мост добавляет сам')
     }
     $key = (Read-Host '  Publishable key (sb_publishable_...)').Trim()
     if ($key -notmatch '^sb_publishable_[A-Za-z0-9_-]+$') {
@@ -350,7 +378,7 @@ function Send-StepLog {
 
 function Send-Report {
     param([string]$TaskId, [string]$Status, $Result, [string]$ErrorText)
-    if (@('ok', 'error', 'rejected') -notcontains $Status) { $Status = 'error' }
+    if (@('ok', 'error', 'rejected', 'timeout') -notcontains $Status) { $Status = 'error' }
     $token = Get-Token
     for ($i = 0; $i -lt 3; $i++) {
         try {
@@ -364,7 +392,17 @@ function Send-Report {
             }
             return $ok
         } catch {
-            Log ('report: ' + $_.Exception.Message) 'warn'
+            $message = $_.Exception.Message
+            if ($Status -eq 'timeout' -and $message -match 'bad status') {
+                # Канал старее моста: relay_report там ещё не знает статус
+                # timeout. Отчёт важнее словаря — уходит error с явной пометкой,
+                # иначе задача осталась бы в claimed и её выполнили бы повторно.
+                Log ('report: канал не знает статус timeout, отправляю error') 'warn'
+                $Status = 'error'
+                $ErrorText = ('[timeout] ' + [string]$ErrorText)
+                continue
+            }
+            Log ('report: ' + $message) 'warn'
             Start-Sleep -Seconds (2 * ($i + 1))
         }
     }
@@ -411,7 +449,13 @@ function Format-Child {
     if ($Run.out) { $parts += $Run.out.TrimEnd() }
     if ($Run.err) { $parts += ('[stderr]' + "`n" + $Run.err.TrimEnd()) }
     if ($Run.readError) { $parts += ('[bridge: ' + $Run.readError + ']') }
-    if ($Run.timedout) { $parts += '[таймаут: процесс остановлен]' }
+    if ($Run.timedout) {
+        if ($Run.stopped) { $parts += '[таймаут: дерево процессов остановлено; код возврата неизвестен]' }
+        else { $parts += '[таймаут: процесс остановлен]' }
+    }
+    if ($Run.job -and -not $Run.outputComplete) {
+        $parts += '[вывод неполный: потомок держал поток после выхода процесса]'
+    }
     if ($Run.code -ne $null -and $Run.code -ne 0) { $parts += ('[код возврата: ' + $Run.code + ']') }
     return ($parts -join "`n")
 }
@@ -452,10 +496,11 @@ function Invoke-PsStep {
         $scriptPath = Join-Path $PSScriptRoot 'ps-step.ps1'
         $childArgs = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ' +
                      (Quote-Arg $scriptPath) + ' ' + (Quote-Arg $configPath)
-        $run = Invoke-Child -File $shell -Arguments $childArgs -TimeoutSec $timeout
-        $text = Format-Child $run
-        if ($text.Length -gt $script:MaxOutput) { $text = $text.Substring(0, $script:MaxOutput) + "`n...[обрезано]" }
-        if ($run.readError -or $run.timedout -or $run.code -ne 0) { return (Reply 'error' $text) }
+        $run = Invoke-LongChild -Exe $shell -ArgLine $childArgs -WaitSeconds $timeout -Action 'ps' `
+            -Detach (Get-StepDetach $Step) -MaxLifetime (Get-StepMaxLifetime $Step)
+        $text = Join-StepRun $run $timeout
+        if ($run.timedout) { return (Reply 'timeout' $text @{ job = [string]$run.job }) }
+        if ($run.readError -or $run.code -ne 0) { return (Reply 'error' $text) }
         return (Reply 'ok' $text)
     } catch {
         return (Reply 'error' ('ps: не удалось запустить изолированный PowerShell (' + $_.Exception.Message + ')'))
@@ -486,15 +531,18 @@ function Invoke-PythonStep {
     }
     $timeout = 300
     if ($Step.timeout) { $timeout = [int]$Step.timeout }
+    $run = $null
     try {
-        $run = Invoke-Child -File $exe -Arguments ($argsList -join ' ') -TimeoutSec $timeout -EnvVars @{ PYTHONIOENCODING = 'utf-8' }
+        $run = Invoke-LongChild -Exe $exe -ArgLine ($argsList -join ' ') -WaitSeconds $timeout -Action 'python' `
+            -Env @{ PYTHONIOENCODING = 'utf-8' } -Detach (Get-StepDetach $Step) -MaxLifetime (Get-StepMaxLifetime $Step)
     } catch {
         return (Reply 'error' ('python: не удалось запустить (' + $_.Exception.Message + ')'))
-    } finally {
-        if ($tmp) { try { [IO.File]::Delete($tmp) } catch { } }
     }
-    $text = Format-Child $run
-    if ($run.readError -or $run.timedout -or ($run.code -ne $null -and $run.code -ne 0)) { return (Reply 'error' $text) }
+    # временный файл удаляем, только если шаг не остался работать в фоне
+    if ($tmp -and -not $run.detached) { try { [IO.File]::Delete($tmp) } catch { } }
+    $text = Join-StepRun $run $timeout
+    if ($run.timedout) { return (Reply 'timeout' $text @{ job = [string]$run.job }) }
+    if ($run.readError -or ($run.code -ne $null -and $run.code -ne 0)) { return (Reply 'error' $text) }
     return (Reply 'ok' $text)
 }
 
@@ -538,13 +586,16 @@ function Invoke-ExecStep {
         $common = Resolve-ChildEncoding $Step.outputEncoding 'outputEncoding'
         $stdout = Resolve-ChildEncoding $Step.stdoutEncoding 'stdoutEncoding' $common
         $stderr = Resolve-ChildEncoding $Step.stderrEncoding 'stderrEncoding' $common
-        $run = Invoke-Child -OutputEncoding $stdout -ErrorEncoding $stderr -File $file -Arguments $argLine -TimeoutSec $timeout -WorkDir $runDir -EnvVars $extra
+        $run = Invoke-LongChild -Exe $file -ArgLine $argLine -WaitSeconds $timeout -RunDir $runDir -Env $extra `
+            -OutCodePage $stdout.CodePage -ErrCodePage $stderr.CodePage -Action 'exec' `
+            -Detach (Get-StepDetach $Step) -MaxLifetime (Get-StepMaxLifetime $Step)
     } catch {
         return (Reply 'error' ('exec: не удалось запустить (' + $_.Exception.Message + ')'))
     }
-    $text = Format-Child $run
+    $text = Join-StepRun $run $timeout
     if (-not $text) { $text = '(нет вывода)' }
-    if ($run.readError -or $run.timedout) { return (Reply 'error' $text) }
+    if ($run.timedout) { return (Reply 'timeout' $text @{ job = [string]$run.job }) }
+    if ($run.readError) { return (Reply 'error' $text) }
     if ($run.code -ne $null -and $run.code -ne 0) { return (Reply 'error' $text) }
     return (Reply 'ok' $text)
 }
@@ -887,16 +938,50 @@ function Invoke-Step {
         'file'     { return (Invoke-FileStep $Step) }
         'pull'     { return (Invoke-PullStep $Step) }
         'update'   { return (Invoke-UpdateStep $Step) }
+        'job'      { return (Invoke-JobStep $Step) }
         default {
             return (Reply 'error' ("неизвестное действие '" + $action + "': его не выполняет ни один плагин"))
         }
     }
 }
 
+function Get-RelayJobTreePids {
+    <# PID деревьев работающих заданий. Уборка после задачи не должна убивать
+       процесс, которым управляют отдельно: иначе 'job status' покажет живое
+       задание, а процесса уже нет. #>
+    $roots = @()
+    foreach ($id in @(Get-RelayJobIds)) {
+        $info = Get-RelayJobInfo $id
+        if (-not $info) { continue }
+        if ($info.state -ne 'running') { continue }
+        if ($info.pid -gt 0) { $roots += [int]$info.pid }
+    }
+    if ($roots.Count -eq 0) { return @() }
+    $protected = @{}
+    foreach ($root in $roots) { $protected[$root] = $true }
+    try {
+        $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+        for ($round = 0; $round -lt 8; $round++) {
+            $added = 0
+            foreach ($proc in $procs) {
+                $childPid = [int]$proc.ProcessId
+                if ($protected.ContainsKey($childPid)) { continue }
+                if ($protected.ContainsKey([int]$proc.ParentProcessId)) {
+                    $protected[$childPid] = $true
+                    $added++
+                }
+            }
+            if ($added -eq 0) { break }
+        }
+    } catch { }
+    return @($protected.Keys)
+}
+
 function Stop-TaskChildren {
     <# Погасить процессы, оставшиеся от шагов: иначе шаг с bat/exe (play.bat)
        держит задачу в claimed, пока ребёнок жив. Предков своего PID не трогаем:
-       2026-12-13 `taskkill /IM cmd.exe` из шага теста убил агент. #>
+       2026-12-13 `taskkill /IM cmd.exe` из шага теста убил агент.
+       Деревья работающих заданий тоже не трогаем — ими управляют через 'job'. #>
     try {
         $anc = @{}; $w = $PID
         while ($w) {
@@ -905,11 +990,23 @@ function Stop-TaskChildren {
             if (-not $pp) { break }
             $w = [int]$pp.ParentProcessId
         }
-        $k = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-               Where-Object { $_.ParentProcessId -eq $PID -and -not $anc.ContainsKey([int]$_.ProcessId) })
-        foreach ($p in $k) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
-        return $k.Count
-    } catch { return 0 }
+        $protected = @{}
+        foreach ($item in @(Get-RelayJobTreePids)) { $protected[[int]$item] = $true }
+        $children = @()
+        foreach ($proc in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
+            if ([int]$proc.ParentProcessId -ne $PID) { continue }
+            if ($anc.ContainsKey([int]$proc.ProcessId)) { continue }
+            $children += $proc
+        }
+        $killed = 0
+        $kept = 0
+        foreach ($proc in $children) {
+            if ($protected.ContainsKey([int]$proc.ProcessId)) { $kept++; continue }
+            Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+            $killed++
+        }
+        return @{ killed = $killed; kept = $kept }
+    } catch { return @{ killed = 0; kept = 0 } }
 }
 
 function Invoke-Task {
@@ -929,6 +1026,7 @@ function Invoke-Task {
     }
     $continueOnError = $false
     if ($Task.continue_on_error) { $continueOnError = [bool]$Task.continue_on_error }
+    $jobRefs = @()
 
     foreach ($step in @($Task.steps)) {
         $name = [string]$step.action
@@ -946,6 +1044,12 @@ function Invoke-Task {
         if ($text.Length -gt $script:MaxOutput) { $text = $text.Substring(0, $script:MaxOutput) + "`n...[обрезано]" }
 
         $entry = [ordered]@{ action = $name; status = [string]$r.status; output = $text; ms = $elapsed }
+        if ($r.job) {
+            # id задания в результате: по нему спрашивают состояние, логи и
+            # отмену, не разыскивая его в каталоге на ПК
+            $entry['job'] = [string]$r.job
+            $jobRefs += [ordered]@{ id = [string]$r.job; action = $name; state = (Get-RelayJobStateName ([string]$r.job)) }
+        }
         $result.steps += $entry
 
         if (-not $Local -and $Task.id) {
@@ -963,7 +1067,9 @@ function Invoke-Task {
         }
 
         $mark = 'ok'
-        if ($r.status -eq 'error') { $mark = 'ERROR' } elseif ($r.status -eq 'rejected') { $mark = 'rejected' }
+        if ($r.status -eq 'error') { $mark = 'ERROR' }
+        elseif ($r.status -eq 'timeout') { $mark = 'TIMEOUT (исход неизвестен)' }
+        elseif ($r.status -eq 'rejected') { $mark = 'rejected' }
         $line = '     ' + $name + ' -> ' + $mark + ' (' + $elapsed + ' ms)'
         if ($r.status -eq 'ok') { Dim $line } else { Err $line }
 
@@ -972,8 +1078,15 @@ function Invoke-Task {
             if (-not $continueOnError) { break }
         }
     }
-    if (-not $Local) { $n = Stop-TaskChildren
-        if ($n) { $result.steps += [ordered]@{ action = 'cleanup'; status = 'ok'; output = "погашено: $n"; ms = 0 } } }
+    if (-not $Local) {
+        $cleanup = Stop-TaskChildren
+        if ($cleanup.killed -gt 0 -or $cleanup.kept -gt 0) {
+            $note = 'погашено: ' + $cleanup.killed
+            if ($cleanup.kept -gt 0) { $note += '; оставлено фоновых заданий: ' + $cleanup.kept }
+            $result.steps += [ordered]@{ action = 'cleanup'; status = 'ok'; output = $note; ms = 0 }
+        }
+    }
+    if ($jobRefs.Count -gt 0) { $result.jobs = $jobRefs }
     $result.finished = (Get-Date).ToUniversalTime().ToString('o')
     return $result
 }
@@ -1209,6 +1322,7 @@ function Mode-Run {
             if (-not $registration.approved) { Warn 'Новый ПК: агент видит заявку и должен подтвердить её перед первой задачей.' }
         }
         Set-Session -Open $true
+        Initialize-RelayJobs
         try { $host.UI.RawUI.WindowTitle = 'relay — сессия открыта' } catch { }
 
         if (-not $script:Quiet) {
@@ -1220,7 +1334,8 @@ function Mode-Run {
             $ptext = 'нет'
             if ($names.Count -gt 0) { $ptext = ($names -join ', ') }
             Say ('  плагины: ' + $ptext) 'Gray'
-            Say ('  шаги:    ps, python, exec, download, file, pull, update') 'Gray'
+            Say ('  шаги:    ps, python, exec, download, file, pull, update, job') 'Gray'
+            Say ('  задания: ' + (Get-RelayJobsDir)) 'Gray'
             Write-Host ''
             Say '  Окно открыто — задачи выполняются. Закрой окно или Ctrl+C, чтобы отключиться.' 'Cyan'
             Say '  ----------------------------------------------------------------' 'DarkGray'
@@ -1248,6 +1363,9 @@ function Mode-Run {
         $beatEvery = 60
 
         while (-not $script:Stop) {
+            # завершения фоновых заданий фиксируем без запроса: иначе в meta ПК и
+            # в 'job list' задание неделями выглядело бы работающим
+            try { Update-RelayJobsWatchdog } catch { Log ('watchdog: ' + $_.Exception.Message) 'warn' }
             $now = Get-Date
             if (($now - $lastHello).TotalSeconds -ge $helloEvery) {
                 try {
@@ -1318,6 +1436,7 @@ function Mode-Run {
                 else {
                     $word = 'готово'
                     if ($status -eq 'error') { $word = 'ошибка' }
+                    if ($status -eq 'timeout') { $word = 'исход неизвестен (задание живёт дальше)' }
                     if ($status -eq 'rejected') { $word = 'отклонено' }
                     Say ((Get-Date).ToString('HH:mm:ss') + '  <- ' + $word + ' ' + $short) 'Green'
                 }
@@ -1330,6 +1449,8 @@ function Mode-Run {
         Log ('fatal: ' + $_.Exception.Message + ' | ' + $_.ScriptStackTrace) 'error'
         $exitCode = 1
     } finally {
+        # дерево процессов не оставляем без надзора: закрытие окна = остановка
+        try { Close-RelayJobs } catch { }
         try { Send-Bye } catch { }
         Set-Session -Open $false
         try { $host.UI.RawUI.WindowTitle = 'relay — остановлен' } catch { }
@@ -1407,6 +1528,21 @@ function Mode-Status {
     if (@($plugins).Count -gt 0) {
         foreach ($p in $plugins) { Say ('  плагин:     ' + $p.id + ' -> ' + (@($p.actions) -join ', ')) 'Gray' }
     } else { Say '  плагины:    нет' 'Gray' }
+
+    $jobIds = @(Get-RelayJobIds)
+    if ($jobIds.Count -gt 0) {
+        $shown = 0
+        foreach ($jobId in $jobIds) {
+            $info = Get-RelayJobInfo $jobId
+            if (-not $info) { continue }
+            if ($info.state -ne 'running' -and $shown -ge 5) { continue }
+            $mark = ' '
+            if ($info.state -eq 'running') { $mark = '*' }
+            Say (' ' + $mark + ' задание:   ' + $info.id + ' — ' + $info.state + ': ' + $info.command) 'Gray'
+            $shown++
+        }
+        Dim ('  каталог заданий и логи: ' + (Get-RelayJobsDir))
+    } else { Say '  задания:    нет' 'Gray' }
 
     if ([IO.File]::Exists($script:LogFile)) {
         Say '' ; Say '  последние строки лога:' 'DarkGray'
@@ -1514,11 +1650,13 @@ function Mode-Task {
     }
     if (-not $doc) { Err ('в файле нет задачи: ' + $TaskFile); return 1 }
     $null = Import-Plugins
+    Initialize-RelayJobs
     Say ''
     Say ('  локальный прогон: ' + $TaskFile) 'White'
     $result = Invoke-Task -Local -Task $doc
     Show-TaskOutput $result
     Write-Host ''
+    Close-RelayJobs
     if ($result.status -eq 'ok') { Ok 'все шаги прошли' ; return 0 }
     Err ('итог: ' + $result.status)
     return 1

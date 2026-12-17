@@ -11,7 +11,8 @@
       1. разбор файлов настоящим парсером PowerShell 5.1 (не tree-sitter);
       2. .bat: без BOM, CRLF, первая строка @echo off, только ASCII;
       3. функции ядра напрямую (dot-source из AST): Reply, Write-Text -Hidden,
-         Get-MapEntries, Expand-Placeholders, Quote-Arg, Out-Text, Invoke-Child;
+         Get-MapEntries, Expand-Placeholders, Quote-Arg, Out-Text, Invoke-Child,
+         задания: таймаут -> статус/логи/ожидание/отмена;
       4. сквозной прогон шагов через CLI: ps, python, exec, file (utf8 и 1251),
          download и оба вида плагинов;
       5. провал шага останавливает задачу и даёт ненулевой код;
@@ -36,6 +37,7 @@ $script:SmokeBad = Join-Path $RepoRoot 'tests\smoke-fail.json'
 $script:SmokeBadNative = Join-Path $RepoRoot 'tests\smoke-fail-native.json'
 $script:SmokeIsolation = Join-Path $RepoRoot 'tests\smoke-isolation.json'
 $script:SmokeEscaping = Join-Path $RepoRoot 'tests\smoke-escaping.json'
+$script:SmokeJobs = Join-Path $RepoRoot 'tests\smoke-jobs.json'
 $script:TmpRoot = Join-Path $RepoRoot 'tests\tmp'
 
 $script:Passed = 0
@@ -225,8 +227,16 @@ function Check-CoreFunctions {
         if ($r.status -ne 'ok' -or $r.output -cne 'Привет') { throw $r.output }
         $r = Invoke-ExecStep @{ file = 'python'; args = @('-c', 'import sys; sys.stdout.buffer.write(bytes.fromhex("d09fd180d0b8d0b2d0b5d182"))') }
         if ($r.status -ne 'ok' -or $r.output -cne 'Привет') { throw $r.output }
+        # По таймауту шаг больше не «error»: процесс продолжает работать как
+        # фоновое задание. Проверяем именно это и отменяем, чтобы не мешать дальше.
         $r = Invoke-PythonStep @{ code = 'import time; print("Привет"); time.sleep(10)'; timeout = 2 }
-        if ($r.status -ne 'error' -or $r.output -notmatch 'Привет' -or $r.output -notmatch 'таймаут') { throw $r.output }
+        if ($r.status -ne 'timeout' -or $r.output -notmatch 'Привет' -or $r.output -notmatch 'таймаут') { throw $r.output }
+        $jobId = [string]$r.job
+        if (-not $jobId) { throw ('таймаут без id задания: ' + $r.output) }
+        $cancel = Invoke-JobStep @{ op = 'cancel'; id = $jobId }
+        if ($cancel.status -ne 'ok') { throw ('отмена после таймаута: ' + (Sub $cancel.output 200)) }
+        $after = Get-RelayJobInfo $jobId
+        if ($after.state -ne 'cancelled') { throw ('состояние после отмены: ' + [string]$after.state) }
         Pass 'python/exec: UTF-8, CP1251, stderr, exit status, validation'
     } catch { Fail ('child encoding: ' + $_.Exception.Message) }
 
@@ -347,6 +357,119 @@ function Check-Escaping {
     else { Fail ('в выводе нет py-hash ' + $hex) }
 }
 
+function Check-JobsCli {
+    <# Тот же сценарий, но через CLI и JSON-шаги: проверяем, что новые поля
+       шага (onTimeout) и действие 'job' доходят из JSON до моста. Маркеры
+       только латиницей — вывод читается в консольной кодировке. #>
+    Section 'задания через CLI (JSON-шаги)'
+    if (-not (Test-Path $script:SmokeJobs)) { Fail ('нет файла ' + $script:SmokeJobs); return }
+    $r = Invoke-BridgeCli @('task', '-TaskFile', $script:SmokeJobs)
+    Diag 'jobs exit' ([string]$r.code)
+    Diag 'вывод jobs' ($r.lines -join ' // ')
+    # первая же строка заканчивается таймаутом, поэтому 'ok' быть не может
+    if ($r.code -eq 1) { Pass 'задача с таймаутом вернула 1 (не ok)' }
+    else {
+        Fail ('задача jobs вернула ' + $r.code)
+        foreach ($line in @($r.lines | Select-Object -Last 25)) { Write-Host ('        ' + $line) -ForegroundColor DarkYellow }
+    }
+    foreach ($marker in @('job-live', 'job job-', 'cancel-me', 'jobs-smoke-ok')) {
+        if ($r.text -match [regex]::Escape($marker)) { Pass ('вывод jobs содержит "' + $marker + '"') }
+        else { Fail ('в выводе jobs нет "' + $marker + '"') }
+    }
+}
+
+function Check-Jobs {
+    <# Главный сценарий 17.12.2026: долгая команда упирается в таймаут. Раньше
+       процесс убивался молча и исход терялся. Теперь шаг обязан вернуть id
+       задания, лог должен читаться во время работы, а код возврата — после
+       завершения. Проверяем и отмену дерева, и честный 'lost' для задания,
+       которое вёл другой процесс. #>
+    Section 'фоновые задания: таймаут, логи, ожидание, отмена'
+    $script:RemoteExecution = $false
+    try {
+        $script:JobMeta = @{}
+        $script:JobRunners = @{}
+
+        $step = @{ file = 'cmd.exe'; args = @('/c', 'echo job-live & ping -n 6 127.0.0.1 >nul & exit /b 5'); timeout = 1 }
+        $r = Invoke-ExecStep $step
+        $jobId = ''
+        if ($r.job) { $jobId = [string]$r.job }
+        if ($r.status -eq 'timeout' -and $jobId) { Pass ('таймаут шага вернул timeout и id ' + $jobId) }
+        else { Fail ('таймаут шага: status={0} job={1} output={2}' -f $r.status, $jobId, (Sub $r.output 200)) }
+        if ($r.output -notmatch 'продолжает работать') { Fail ('в ответе нет явного «задание продолжает работать»: ' + (Sub $r.output 200)) }
+
+        $info = Get-RelayJobInfo $jobId
+        if ($info -and $info.state -eq 'running') { Pass 'после таймаута задание живо' }
+        else { Fail ('состояние после таймаута: ' + [string]$info.state) }
+        if ($info -and (Get-Process -Id $info.pid -ErrorAction SilentlyContinue)) { Pass ('процесс задания существует (pid ' + $info.pid + ')') }
+        else { Fail 'процесса задания нет, хотя состояние running' }
+
+        $logs = Invoke-JobStep @{ op = 'logs'; id = $jobId; tail = 20 }
+        if ($logs.status -eq 'ok' -and $logs.output -match 'job-live') { Pass 'лог читается до завершения задания' }
+        else { Fail ('лог до завершения: ' + (Sub $logs.output 300)) }
+
+        $wait = Invoke-JobStep @{ op = 'wait'; id = $jobId; timeout = 40 }
+        $info = Get-RelayJobInfo $jobId
+        if ($info.state -eq 'finished' -and $null -ne $info.exit_code -and [int]$info.exit_code -eq 5) {
+            Pass 'ожидание дало код возврата 5'
+        } else {
+            Fail ('код после ожидания: state={0} exit={1}' -f $info.state, [string]$info.exit_code)
+        }
+        if ($wait.status -eq 'error') { Pass 'ненулевой код в job wait — error' }
+        else { Fail ('job wait с кодом 5 вернул статус ' + $wait.status) }
+
+        # код возврата обязан пережить перезапуск моста: его хранит meta.json
+        $metaPath = Join-Path (Get-RelayJobDir $jobId) 'meta.json'
+        $saved = Read-Json $metaPath
+        if ($saved -and [int]$saved.exit_code -eq 5 -and [string]$saved.state -eq 'finished') {
+            Pass 'итог задания записан в meta.json'
+        } else { Fail 'meta.json не сохранил код возврата' }
+
+        # отмена: дерево процессов должно умереть, а не только родитель
+        $step = @{ file = 'cmd.exe'; args = @('/c', 'echo cancel-me & ping -n 60 127.0.0.1 >nul'); timeout = 1 }
+        $r2 = Invoke-ExecStep $step
+        $cancelId = ''
+        if ($r2.job) { $cancelId = [string]$r2.job }
+        $before = Get-RelayJobInfo $cancelId
+        $cancel = Invoke-JobStep @{ op = 'cancel'; id = $cancelId }
+        $after = Get-RelayJobInfo $cancelId
+        if ($cancel.status -eq 'ok' -and $after.state -eq 'cancelled') { Pass 'отмена: состояние cancelled' }
+        else { Fail ('отмена: status={0} state={1}' -f $cancel.status, [string]$after.state) }
+        if ($before -and -not (Get-Process -Id $before.pid -ErrorAction SilentlyContinue)) { Pass 'отмена: процесса нет' }
+        else { Fail 'отмена: процесс остался жив' }
+        if ($null -eq $after.exit_code) { Pass 'отмена не выдумывает код возврата' }
+        else { Fail ('после отмены записан код ' + [string]$after.exit_code) }
+
+        # onTimeout: kill — прежнее поведение, но остановка подтверждается
+        $step = @{ file = 'cmd.exe'; args = @('/c', 'ping -n 60 127.0.0.1 >nul'); timeout = 1; onTimeout = 'kill' }
+        $r3 = Invoke-ExecStep $step
+        if ($r3.status -eq 'timeout' -and $r3.output -match 'остановлен') { Pass 'onTimeout kill: остановка подтверждена' }
+        else { Fail ('onTimeout kill: ' + (Sub $r3.output 300)) }
+
+        # задание, которое вёл другой процесс моста: исход неизвестен
+        $orphanId = 'job-20260101-000000-abcd'
+        New-Item -ItemType Directory -Path (Get-RelayJobDir $orphanId) -Force | Out-Null
+        Write-Json -Path (Join-Path (Get-RelayJobDir $orphanId) 'meta.json') -Object @{
+            id = $orphanId; state = 'running'; pid = 999999; started = '2026-01-01T00:00:00.0000000Z'
+            command = 'orphan.exe'; action = 'exec'; streams_open = $true
+        }
+        $orphan = Get-RelayJobInfo $orphanId
+        if ($orphan.state -eq 'lost') { Pass 'задание без владельца помечается lost' }
+        else { Fail ('задание без владельца: ' + [string]$orphan.state) }
+        if ($orphan.note -match 'неизвестен') { Pass 'lost честно говорит, что код неизвестен' }
+        else { Fail ('нет пометки о неизвестном коде: ' + [string]$orphan.note) }
+        $null = Invoke-JobStep @{ op = 'status'; id = 'last' }
+        Remove-RelayJobDir $orphanId
+
+        # короткий шаг не должен оставлять каталог задания
+        $r4 = Invoke-ExecStep @{ file = 'cmd.exe'; args = @('/c', 'echo quick-ok') }
+        if ($r4.status -eq 'ok' -and $r4.output -match 'quick-ok' -and -not $r4.job) { Pass 'короткий шаг без задания' }
+        else { Fail ('короткий шаг: status={0} job={1}' -f $r4.status, [string]$r4.job) }
+
+        Close-RelayJobs
+    } catch { Fail ('jobs: ' + $_.Exception.Message) }
+}
+
 function Check-Cli {
     Section 'CLI'
     foreach ($mode in @('plugins', 'status', 'stop')) {
@@ -394,6 +517,7 @@ $script:PollSecs = 2
 $script:Token = ''
 $script:Channel = $null
 $script:Stop = $false
+$script:RemoteExecution = $false
 $script:RelayVersion = 'smoke'
 $script:Code = 1
 
@@ -417,12 +541,15 @@ try {
         }
         . (Join-Path $RepoRoot 'bridge/hosts.ps1')
         . (Join-Path $RepoRoot 'bridge/child.ps1')
+        . (Join-Path $RepoRoot 'bridge/jobs.ps1')
         Check-Computers
         Check-CoreFunctions
     }
 
     Check-Steps
     Check-Escaping
+    Check-Jobs
+    Check-JobsCli
     Check-Failure
     Check-Cli
     Check-Shot

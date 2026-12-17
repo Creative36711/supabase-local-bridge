@@ -18,8 +18,14 @@ function Get-ComputerMeta {
     foreach ($program in @('git', 'python', 'node', 'powershell', 'pwsh')) {
         if (Get-Command $program -ErrorAction SilentlyContinue) { $programs += $program }
     }
-    $actions = @('ps', 'python', 'exec', 'download', 'file', 'pull', 'update')
+    $actions = @('ps', 'python', 'exec', 'download', 'file', 'pull', 'update', 'job')
     foreach ($plugin in @($script:Plugins)) { $actions += @($plugin.actions) }
+    # Работающие задания видны агенту заранее: повторять команду вслепую,
+    # пока прошлый запуск ещё идёт, нельзя.
+    $jobs = @{ running = 0; commands = @() }
+    if (Get-Command Get-RelayJobsSummary -ErrorAction SilentlyContinue) {
+        try { $jobs = Get-RelayJobsSummary } catch { }
+    }
     return @{
         machine_name = $script:MachineName
         user = [string]$env:USERNAME
@@ -30,7 +36,9 @@ function Get-ComputerMeta {
         actions = @($actions | Sort-Object -Unique)
         programs = $programs
         powershell = $PSVersionTable.PSVersion.ToString()
-        protocol = 2
+        jobs_running = $jobs.running
+        jobs = @($jobs.commands)
+        protocol = 3
     }
 }
 

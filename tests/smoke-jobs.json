@@ -1,0 +1,37 @@
+{
+  "_note": "Фоновые задания: таймаут шага не теряет результат. Маркеры только латиницей: вывод дочернего процесса читается в консольной кодировке. Задача заканчивается статусом timeout (исход Unknown), поэтому CLI вернёт 1 — это ожидаемо.",
+  "kind": "jobs",
+  "title": "фоновые задания: статус, логи, ожидание, отмена",
+  "continue_on_error": true,
+  "steps": [
+    {
+      "_note": "Долгая команда с кодом возврата 5: шаг истекает через 1 с и не убивает процесс",
+      "action": "exec",
+      "file": "cmd.exe",
+      "args": ["/c", "echo job-live & ping -n 6 127.0.0.1 >nul & exit /b 5"],
+      "timeout": 1
+    },
+    { "_note": "id не указан: имеется в виду последнее задание", "action": "job", "op": "status" },
+    { "action": "job", "op": "logs", "tail": 20 },
+    { "_note": "ждём завершения и получаем код возврата", "action": "job", "op": "wait", "timeout": 40 },
+    { "action": "job", "op": "status" },
+    {
+      "_note": "второе долгое задание отменяем вместе с деревом процессов",
+      "action": "exec",
+      "file": "cmd.exe",
+      "args": ["/c", "echo cancel-me & ping -n 60 127.0.0.1 >nul"],
+      "timeout": 1
+    },
+    { "action": "job", "op": "cancel" },
+    { "action": "job", "op": "status" },
+    {
+      "_note": "onTimeout: kill — прежнее поведение, но с подтверждённой остановкой",
+      "action": "exec",
+      "file": "cmd.exe",
+      "args": ["/c", "ping -n 60 127.0.0.1 >nul"],
+      "timeout": 1,
+      "onTimeout": "kill"
+    },
+    { "_note": "мост жив после всех таймаутов и отмен", "action": "ps", "code": "'jobs-smoke-ok'" }
+  ]
+}
