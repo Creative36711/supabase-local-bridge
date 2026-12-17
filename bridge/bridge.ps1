@@ -121,10 +121,10 @@ function Write-Text {
     if ([IO.File]::Exists($Path)) {
         try { [IO.File]::SetAttributes($Path, [IO.FileAttributes]::Normal) } catch { }
     }
-    $encoder = New-Object Text.UTF8Encoding($false)
-    # GetBytes() BOM не добавляет никогда — признак UTF-8 приходится писать самому
-    $bytes = $encoder.GetBytes($Text)
-    if ($Bom) { $bytes = [byte[]]($encoder.GetPreamble() + $bytes) }
+    # GetBytes() BOM не добавляет никогда, а у UTF8Encoding($false) и GetPreamble()
+    # пустой: признак UTF-8 берём у статического UTF8, иначе BOM не появится вовсе.
+    $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes($Text)
+    if ($Bom) { $bytes = [byte[]]([Text.Encoding]::UTF8.GetPreamble() + $bytes) }
     $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
     try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
     if ($Hidden) {
