@@ -388,7 +388,7 @@ function Send-StepLog {
 }
 
 function Send-Report {
-    param([string]$TaskId, [string]$Status, $Result, [string]$ErrorText)
+    param([string]$TaskId, [string]$Status, $Result, [string]$ErrorText, [switch]$Quiet)
     if (@('ok', 'error', 'rejected', 'timeout') -notcontains $Status) { $Status = 'error' }
     $token = Get-Token
     for ($i = 0; $i -lt 3; $i++) {
@@ -411,12 +411,12 @@ function Send-Report {
             if ($Status -eq 'timeout' -and $message -match 'bad status|check constraint|status_check') {
                 # Отчёт важнее словаря — уходит error с явной пометкой, иначе
                 # задача осталась бы в claimed и её выполнили бы повторно.
-                Log ('report: канал не знает статус timeout, отправляю error') 'warn'
+                if (-not $Quiet) { Log ('report: канал не знает статус timeout, отправляю error') 'warn' }
                 $Status = 'error'
                 $ErrorText = ('[timeout] ' + [string]$ErrorText)
                 continue
             }
-            Log ('report: ' + $message) 'warn'
+            if (-not $Quiet) { Log ('report: ' + $message) 'warn' }
             Start-Sleep -Seconds (2 * ($i + 1))
         }
     }
@@ -435,17 +435,22 @@ function Add-PendingReport {
 function Send-PendingReports {
     <# Повтор — на круге heartbeat: Send-Report сам делает попытки с паузой, и на
        каждом опросе очереди он мешал бы забирать задачи. #>
+    # @($null) — это массив из одного $null, а не пустой: без этой проверки цикл
+    # получал $item = $null и падал на $item.tries, а ошибка уходила в catch hello
+    # и выглядела как «канал недоступен» на каждом круге.
+    if (-not $script:PendingReports) { return }
     $items = @($script:PendingReports)
-    if ($items.Count -eq 0) { return }
     $left = @()
     foreach ($item in $items) {
-        if (Send-Report -TaskId $item.task -Status $item.status -Result $item.result -ErrorText $item.error) {
+        if (Send-Report -TaskId $item.task -Status $item.status -Result $item.result -ErrorText $item.error -Quiet) {
             Log ('report retry ok ' + $item.task) 'info'
             Dim ('отчёт ' + ([string]$item.task).Substring(0, 8) + ' ушёл повторно')
             continue
         }
         $item.tries = [int]$item.tries + 1
-        if ($item.tries -lt 240) { $left += $item } else { Err ('отчёт ' + $item.task + ' не ушёл за 240 попыток') }
+        if ($item.tries -ge 240) { Err ('отчёт ' + $item.task + ' не ушёл за 240 попыток'); continue }
+        if ($item.tries -eq 1 -or ($item.tries % 10) -eq 0) { Log ('report retry ' + $item.tries + ': ' + $item.task) 'warn' }
+        $left += $item
     }
     $script:PendingReports = $left
 }
@@ -1387,7 +1392,7 @@ function Mode-Run {
                         break
                     }
                     $lastHello = Get-Date
-                    Send-PendingReports
+                    try { Send-PendingReports } catch { Err ('повтор отчёта: ' + $_.Exception.Message) }
                 } catch {
                     Warn ('канал недоступен: ' + $_.Exception.Message)
                     Log ('hello: ' + $_.Exception.Message) 'warn'
