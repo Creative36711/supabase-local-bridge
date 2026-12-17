@@ -121,7 +121,10 @@ function Write-Text {
     if ([IO.File]::Exists($Path)) {
         try { [IO.File]::SetAttributes($Path, [IO.FileAttributes]::Normal) } catch { }
     }
-    $bytes = (New-Object Text.UTF8Encoding(($Bom -eq $true))).GetBytes($Text)
+    $encoder = New-Object Text.UTF8Encoding($false)
+    # GetBytes() BOM не добавляет никогда — признак UTF-8 приходится писать самому
+    $bytes = $encoder.GetBytes($Text)
+    if ($Bom) { $bytes = [byte[]]($encoder.GetPreamble() + $bytes) }
     $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
     try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
     if ($Hidden) {
