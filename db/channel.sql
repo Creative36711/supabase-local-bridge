@@ -75,7 +75,9 @@ create table if not exists relay_tasks (
     steps       jsonb not null default '[]'::jsonb,
     target_host text,                                  -- null = любой ПК
     status      text not null default 'queued'
-                check (status in ('queued','claimed','ok','error','rejected','cancelled')),
+                -- timeout: шаг не получил результата за отведённое время, но
+                -- процесс не убит молча — он стал фоновым заданием (см. docs/jobs.md)
+                check (status in ('queued','claimed','ok','error','rejected','cancelled','timeout')),
     claimed_by  text,
     claimed_at  timestamptz,
     finished_at timestamptz,
@@ -94,7 +96,7 @@ create table if not exists relay_steps (
     task_id    uuid references relay_tasks(id) on delete cascade,
     hostname   text,
     action     text,
-    status     text,
+    status     text,                                   -- ok/error/timeout/progress
     output     text,
     ms         int,
     created_at timestamptz not null default now()
@@ -338,7 +340,9 @@ create or replace function relay_report(
 language plpgsql security definer set search_path = public, extensions as $$
 begin
     if not relay_authorize(p_token, p_host) then return false; end if;
-    if p_status not in ('ok', 'error', 'rejected') then
+    -- timeout: задача завершилась без результата, потому что шаг продолжает
+    -- работать фоновым заданием. Это не «error» и не «ok».
+    if p_status not in ('ok', 'error', 'rejected', 'timeout') then
         raise exception 'bad status %', p_status using errcode = 'P0001';
     end if;
     update relay_tasks set
