@@ -242,7 +242,10 @@ function Sync-RelayCopy {
 
 function Test-RelayLocalEdits {
     <# Есть ли у рабочей копии свои правки. Люди получают код архивом и .git не
-       имеют, но разработчик репозитория — имеет, и затирать его работу нельзя. #>
+       имеют, но разработчик репозитория — имеет, и затирать его работу нельзя.
+       Смотрим только неиндексированные изменения: обновление индексирует то, что
+       записало само (HEAD копии не двигается), иначе после первого же обновления
+       копия навсегда выглядела бы грязной и обновляться больше не стала бы. #>
     param([string]$Root = '')
     if (-not $Root) { $Root = $script:RepoDir }
     if (-not $Root -or -not [IO.Directory]::Exists((Join-Path $Root '.git'))) {
@@ -254,11 +257,24 @@ function Test-RelayLocalEdits {
     $saved = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $out = & cmd.exe /c ('git -C "' + $Root + '" status --porcelain 2>&1')
+        $changed = & cmd.exe /c ('git -C "' + $Root + '" diff --name-only 2>&1')
+        $others = & cmd.exe /c ('git -C "' + $Root + '" ls-files --others --exclude-standard 2>&1')
     } finally { $ErrorActionPreference = $saved }
+    $out = @($changed) + @($others) | Where-Object { $_ -and ([string]$_).Trim() }
     $text = (($out | Out-String)).Trim()
     if ($text) { return @{ dirty = $true; note = $text } }
     return @{ dirty = $false; note = '' }
+}
+
+function Index-RelayCopy {
+    <# Индексируем записанное. HEAD копии обновление не двигает, и без индексации
+       следующая проверка правок приняла бы наши же файлы за правки руками. #>
+    param([string]$Root)
+    if (-not [IO.Directory]::Exists((Join-Path $Root '.git'))) { return }
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return }
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $null = & cmd.exe /c ('git -C "' + $Root + '" add -A 2>&1') } finally { $ErrorActionPreference = $saved }
 }
 
 function Backup-RelayCore {
@@ -333,6 +349,7 @@ function Update-RelayCode {
         $report.changed = @($sync.changed).Count
         $report.removed = @($sync.removed)
         $report.updated = (($report.added + $report.changed + $report.removed.Count) -gt 0)
+        Index-RelayCopy -Root $Root
         return $report
     } catch {
         $report.error = $_.Exception.Message
