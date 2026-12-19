@@ -57,7 +57,8 @@ def validate_steps(steps: object) -> list:
 
 
 def build_dispatch_sql(steps: list, host: str | None = None,
-                       title: str | None = None, created_by: str | None = None) -> str:
+                       title: str | None = None, created_by: str | None = None,
+                       continue_on_error: bool = False) -> str:
     """Готовый запрос relay_dispatch. Пустые опциональные параметры опускаются."""
     validate_steps(steps)
     steps_json = json.dumps(steps, ensure_ascii=False, separators=(",", ":"))
@@ -68,6 +69,8 @@ def build_dispatch_sql(steps: list, host: str | None = None,
         params.append(f"p_title := {sql_literal(title)}")
     if created_by:
         params.append(f"p_created_by := {sql_literal(created_by)}")
+    if continue_on_error:
+        params.append("p_continue_on_error := true")
     body = ",\n  ".join(params)
     return f"select id, target_host, status from relay_dispatch(\n  {body});\n"
 
@@ -93,11 +96,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="hostname из relay_computers; без него — любой доступный ПК")
     parser.add_argument("--title", default=None, help="описание задачи")
     parser.add_argument("--created-by", default=None, help="метка автора задачи")
+    parser.add_argument("--continue-on-error", action="store_true",
+                        help="выполнять следующие шаги после ошибки (не включено по умолчанию)")
     args = parser.parse_args(argv)
     try:
         steps = load_steps(args.steps_file)
         sql = build_dispatch_sql(steps, host=args.host, title=args.title,
-                                 created_by=args.created_by)
+                                 created_by=args.created_by,
+                                 continue_on_error=args.continue_on_error)
     except (OSError, ValueError) as exc:
         print(f"ошибка: {exc}", file=sys.stderr)
         return 2

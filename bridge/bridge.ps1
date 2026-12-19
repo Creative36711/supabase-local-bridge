@@ -70,6 +70,7 @@ $script:Stop     = $false
 $script:Mutex    = $null
 $script:Quiet    = [bool]$Quiet
 $script:CurrentTaskId = ''
+$script:CurrentStepTitle = ''
 $script:RemoteExecution = $false
 $script:CancelKey = $null
 $script:PluginContext = $null
@@ -85,6 +86,7 @@ $script:SchemaState  = $null
 . (Join-Path $PSScriptRoot 'hosts.ps1')
 . (Join-Path $PSScriptRoot 'child.ps1')
 . (Join-Path $PSScriptRoot 'jobs.ps1')
+. (Join-Path $PSScriptRoot 'transport.ps1')
 
 # ---------------------------------------------------------------- console ----
 function Say {
@@ -287,7 +289,8 @@ function Invoke-Rpc {
     param([string]$Fn, [hashtable]$Body)
     $ch = Get-Channel
     $uri = $ch.url + '/rest/v1/rpc/' + $Fn
-    $json = $Body | ConvertTo-Json -Depth 20 -Compress
+    $json = ConvertTo-Json -InputObject $Body -Depth 20 -Compress
+    $json = ConvertTo-RelaySafeJson $json
     $bytes = [Text.Encoding]::UTF8.GetBytes($json)
     $headers = @{ apikey = $ch.key; Authorization = ('Bearer ' + $ch.key) }
     try {
@@ -372,21 +375,6 @@ function Get-QueuedTasks {
     return @($rows)
 }
 
-function Send-StepLog {
-    param([string]$TaskId, [string]$Action, [string]$Status, [string]$Output, [int]$Ms)
-    try {
-        return (Invoke-Rpc -Fn 'relay_step' -Body @{
-            p_token  = (Get-Token)
-            p_host   = $script:HostId
-            p_task   = $TaskId
-            p_action = $Action
-            p_status = $Status
-            p_output = $Output
-            p_ms     = $Ms
-        })
-    } catch { Log ('step log: ' + $_.Exception.Message) 'warn'; return $null }
-}
-
 function Send-Report {
     param([string]$TaskId, [string]$Status, $Result, [string]$ErrorText, [switch]$Quiet)
     if (@('ok', 'error', 'rejected', 'timeout') -notcontains $Status) { $Status = 'error' }
@@ -427,9 +415,10 @@ function Add-PendingReport {
     <# Отчёт, который не ушёл, терять нельзя: задача останется в claimed, а аренду
        продлевает heartbeat — сама она в очередь уже не вернётся. #>
     param([string]$TaskId, [string]$Status, $Result, [string]$ErrorText)
-    if (-not $script:PendingReports) { $script:PendingReports = @() }
+    if (-not $script:PendingReports) { Load-PendingReports }
     $rest = @($script:PendingReports | Where-Object { $_.task -ne $TaskId })
     $script:PendingReports = $rest + @(@{ task = $TaskId; status = $Status; result = $Result; error = $ErrorText; tries = 0 })
+    Save-PendingReports
 }
 
 function Send-PendingReports {
@@ -438,7 +427,8 @@ function Send-PendingReports {
     # @($null) — это массив из одного $null, а не пустой: без этой проверки цикл
     # получал $item = $null и падал на $item.tries, а ошибка уходила в catch hello
     # и выглядела как «канал недоступен» на каждом круге.
-    if (-not $script:PendingReports) { return }
+    if (-not $script:PendingReports) { Load-PendingReports }
+    if (-not $script:PendingReports -or @($script:PendingReports).Count -eq 0) { return }
     $items = @($script:PendingReports)
     $left = @()
     foreach ($item in $items) {
@@ -447,12 +437,12 @@ function Send-PendingReports {
             Dim ('отчёт ' + ([string]$item.task).Substring(0, 8) + ' ушёл повторно')
             continue
         }
-        $item.tries = [int]$item.tries + 1
-        if ($item.tries -ge 240) { Err ('отчёт ' + $item.task + ' не ушёл за 240 попыток'); continue }
+        if ([int]$item.tries -lt 2147483647) { $item.tries = [int]$item.tries + 1 }
         if ($item.tries -eq 1 -or ($item.tries % 10) -eq 0) { Log ('report retry ' + $item.tries + ': ' + $item.task) 'warn' }
         $left += $item
     }
     $script:PendingReports = $left
+    Save-PendingReports
 }
 
 # ------------------------------------------------------------------ ответ ----
@@ -1039,6 +1029,7 @@ function Invoke-Task {
 
     foreach ($step in @($Task.steps)) {
         $name = [string]$step.action
+        $script:CurrentStepTitle = [string]$step.title
         $started = Get-Date
         $r = $null
         try { $r = Invoke-Step $step }
@@ -1053,6 +1044,7 @@ function Invoke-Task {
         if ($text.Length -gt $script:MaxOutput) { $text = $text.Substring(0, $script:MaxOutput) + "`n...[обрезано]" }
 
         $entry = [ordered]@{ action = $name; status = [string]$r.status; output = $text; ms = $elapsed }
+        if ($script:CurrentStepTitle) { $entry['title'] = $script:CurrentStepTitle }
         if ($r.job) {
             # id задания в результате: по нему спрашивают состояние, логи и
             # отмену, не разыскивая его в каталоге на ПК
@@ -1062,7 +1054,7 @@ function Invoke-Task {
         $result.steps += $entry
 
         if (-not $Local -and $Task.id) {
-            $mine = Send-StepLog -TaskId ([string]$Task.id) -Action $name -Status ([string]$r.status) -Output $text -Ms $elapsed
+            $mine = Send-StepLog -TaskId ([string]$Task.id) -Action $name -Status ([string]$r.status) -Output $text -Ms $elapsed -Title $script:CurrentStepTitle
             # сервер сказал "это уже не твоя задача": аренда истекла и её забрал
             # другой мост или другой агент. Работать дальше нельзя: свой отчёт
             # всё равно не примут, а следующий шаг испортит чужой результат.
@@ -1079,7 +1071,9 @@ function Invoke-Task {
         if ($r.status -eq 'error') { $mark = 'ERROR' }
         elseif ($r.status -eq 'timeout') { $mark = 'TIMEOUT (исход неизвестен)' }
         elseif ($r.status -eq 'rejected') { $mark = 'rejected' }
-        $line = '     ' + $name + ' -> ' + $mark + ' (' + $elapsed + ' ms)'
+        $label = $name
+        if ($script:CurrentStepTitle) { $label += ' [' + $script:CurrentStepTitle + ']' }
+        $line = '     ' + $label + ' -> ' + $mark + ' (' + $elapsed + ' ms)'
         if ($r.status -eq 'ok') { Dim $line } else { Err $line }
 
         if ($r.status -ne 'ok') {
@@ -1096,6 +1090,7 @@ function Invoke-Task {
         }
     }
     if ($jobRefs.Count -gt 0) { $result.jobs = $jobRefs }
+    $script:CurrentStepTitle = ''
     $result.finished = (Get-Date).ToUniversalTime().ToString('o')
     return $result
 }
@@ -1339,6 +1334,8 @@ function Mode-Run {
         }
         Set-Session -Open $true
         Initialize-RelayJobs
+        Load-PendingReports
+        try { Send-PendingReports } catch { Log ('pending reports startup: ' + $_.Exception.Message) 'warn' }
         try { $host.UI.RawUI.WindowTitle = 'relay — сессия открыта' } catch { }
 
         if (-not $script:Quiet) {

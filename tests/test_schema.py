@@ -15,7 +15,7 @@ class SchemaTests(unittest.TestCase):
         # relay_report тоже в списке: без него старый канал не знал бы статус timeout
         self.assertEqual(sorted(set(functions)), sorted([
             'relay_authorize', 'relay_enroll', 'relay_hello', 'relay_bye',
-            'relay_claim', 'relay_register', 'relay_dispatch', 'relay_report',
+            'relay_claim', 'relay_step', 'relay_register', 'relay_dispatch', 'relay_report',
             'relay_schema_version']))
         for name in functions:
             pattern = r'create or replace function ' + name + r'\([\s\S]*?\n\$\$;'

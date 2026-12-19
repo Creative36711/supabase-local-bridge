@@ -166,6 +166,38 @@ function Check-CoreFunctions {
     } catch { Fail ('Reply: ' + $_.Exception.Message) }
 
     try {
+        $malformed = 'A' + [char]0xD800 + [char]0xDC00 + [char]0xD800 + [char]0xFFFD + [char]1 + "`t`r`nZ"
+        $safe = ConvertTo-RelaySafeText $malformed
+        if ($safe -ceq ('A' + [char]0xD800 + [char]0xDC00 + '???' + "`t`r`nZ")) {
+            $json = ConvertTo-RelaySafeJson (ConvertTo-Json -InputObject @{ result = @{ output = $malformed; literal = '\u0001' } } -Depth 10 -Compress)
+            $parsed = $json | ConvertFrom-Json
+            $roundtrip = $parsed.result.output
+            if ($roundtrip -cne $safe -or $parsed.result.literal -cne '\u0001') { throw 'строка не прошла JSON round-trip' }
+            Pass 'RPC sanitizer: суррогаты, replacement, control chars и JSON'
+        } else { Fail ('RPC sanitizer: неверный результат ' + $safe) }
+    } catch { Fail ('RPC sanitizer: ' + $_.Exception.Message) }
+
+    try {
+        $titlePath = Join-Path $script:HomeDir 'title-smoke.txt'
+        $task = @{ steps = @(@{ action = 'file'; path = $titlePath; content = 'step title smoke'; title = 'smoke title' }) }
+        $result = Invoke-Task -Local -Task $task
+        if ($result.status -eq 'ok' -and $result.steps[0].title -eq 'smoke title' -and (Test-Path $titlePath)) {
+            Pass 'step title: сохраняется в локальном result'
+        } else { throw ('result status/title/output: ' + $result.status + '/' + $result.steps[0].title + '/' + $result.steps[0].output) }
+        Remove-Item $titlePath -Force -ErrorAction SilentlyContinue
+    } catch { Fail ('step title result: ' + $_.Exception.Message) }
+
+    try {
+        $utf16Path = Join-Path $script:HomeDir 'utf16-output.log'
+        $utf16 = [Text.Encoding]::Unicode.GetPreamble() + [Text.Encoding]::Unicode.GetBytes("wsl: привет`r`n")
+        [IO.File]::WriteAllBytes($utf16Path, $utf16)
+        $decoded = Read-RelayJobLogText -LogPath $utf16Path -CodePage 65001 -MaxChars 100
+        if ($decoded.text -ceq "wsl: привет`r`n") { Pass 'job logs: автоопределение UTF-16LE BOM' }
+        else { Fail ('job logs UTF-16: ' + $decoded.text) }
+        Remove-Item $utf16Path -Force
+    } catch { Fail ('job logs UTF-16: ' + $_.Exception.Message) }
+
+    try {
         $f = Join-Path $script:HomeDir 'hidden.txt'
         Write-Text -Path $f -Text 'первый' -Hidden
         $attrs = [IO.File]::GetAttributes($f)
@@ -184,6 +216,19 @@ function Check-CoreFunctions {
         Send-PendingReports
         Pass 'повтор отчётов: пустой список не падает'
     } catch { Fail ('повтор отчётов: ' + $_.Exception.Message) }
+
+    try {
+        $script:PendingReports = @(@{ task = 'smoke-task'; status = 'error'; result = @{ steps = @(@{ output = 'сохранено' }) }; error = 'x'; tries = 3 })
+        Save-PendingReports
+        $script:PendingReports = @()
+        Load-PendingReports
+        if (@($script:PendingReports).Count -eq 1 -and $script:PendingReports[0].task -eq 'smoke-task' -and
+            $script:PendingReports[0].result.steps[0].output -eq 'сохранено') {
+            Pass 'pending report: сохраняется и переживает перезапуск'
+        } else { throw ('неверное содержимое сохранённого отчёта: ' + (ConvertTo-Json -InputObject $script:PendingReports -Depth 20 -Compress)) }
+        $script:PendingReports = @()
+        Save-PendingReports
+    } catch { Fail ('pending report persistence: ' + $_.Exception.Message) }
 
     try {
         $fromHash = @(Get-MapEntries @{ a = 1; b = 2 }) | Sort-Object { $_.name }
@@ -813,6 +858,7 @@ try {
         . (Join-Path $RepoRoot 'bridge/hosts.ps1')
         . (Join-Path $RepoRoot 'bridge/child.ps1')
         . (Join-Path $RepoRoot 'bridge/jobs.ps1')
+        . (Join-Path $RepoRoot 'bridge/transport.ps1')
         Check-Computers
         Check-CoreFunctions
         Check-Update
