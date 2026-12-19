@@ -289,8 +289,8 @@ function Invoke-Rpc {
     param([string]$Fn, [hashtable]$Body)
     $ch = Get-Channel
     $uri = $ch.url + '/rest/v1/rpc/' + $Fn
-    $safeBody = ConvertTo-RelaySafeValue $Body
-    $json = $safeBody | ConvertTo-Json -Depth 20 -Compress
+    $json = ConvertTo-Json -InputObject $Body -Depth 20 -Compress
+    $json = ConvertTo-RelaySafeJson $json
     $bytes = [Text.Encoding]::UTF8.GetBytes($json)
     $headers = @{ apikey = $ch.key; Authorization = ('Bearer ' + $ch.key) }
     try {

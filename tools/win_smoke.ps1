@@ -169,9 +169,10 @@ function Check-CoreFunctions {
         $malformed = 'A' + [char]0xD800 + [char]0xDC00 + [char]0xD800 + [char]0xFFFD + [char]1 + "`t`r`nZ"
         $safe = ConvertTo-RelaySafeText $malformed
         if ($safe -ceq ('A' + [char]0xD800 + [char]0xDC00 + '???' + "`t`r`nZ")) {
-            $body = ConvertTo-RelaySafeValue @{ result = @{ output = $malformed } }
-            $roundtrip = (($body | ConvertTo-Json -Depth 10 -Compress) | ConvertFrom-Json).result.output
-            if ($roundtrip -cne $safe) { throw 'строка не прошла JSON round-trip' }
+            $json = ConvertTo-RelaySafeJson (ConvertTo-Json -InputObject @{ result = @{ output = $malformed; literal = '\u0001' } } -Depth 10 -Compress)
+            $parsed = $json | ConvertFrom-Json
+            $roundtrip = $parsed.result.output
+            if ($roundtrip -cne $safe -or $parsed.result.literal -cne '\u0001') { throw 'строка не прошла JSON round-trip' }
             Pass 'RPC sanitizer: суррогаты, replacement, control chars и JSON'
         } else { Fail ('RPC sanitizer: неверный результат ' + $safe) }
     } catch { Fail ('RPC sanitizer: ' + $_.Exception.Message) }

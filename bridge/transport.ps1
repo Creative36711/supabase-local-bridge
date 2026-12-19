@@ -36,27 +36,18 @@ function ConvertTo-RelaySafeText {
     return $builder.ToString()
 }
 
-function ConvertTo-RelaySafeValue {
-    <# Санитизирует рекурсивно все строки RPC, включая result и ошибки шагов. #>
-    param($Value)
-    if ($null -eq $Value) { return $null }
-    if ($Value -is [string]) { return (ConvertTo-RelaySafeText $Value) }
-    if ($Value -is [Collections.IDictionary]) {
-        $copy = @{}
-        foreach ($key in $Value.Keys) { $copy[[string]$key] = ConvertTo-RelaySafeValue $Value[$key] }
-        return $copy
-    }
-    if ($Value -is [Collections.IList]) {
-        $copy = New-Object object[] $Value.Count
-        for ($i = 0; $i -lt $Value.Count; $i++) { $copy[$i] = ConvertTo-RelaySafeValue $Value[$i] }
-        return ,$copy
-    }
-    if ($Value -is [pscustomobject]) {
-        $copy = @{}
-        foreach ($property in $Value.PSObject.Properties) { $copy[$property.Name] = ConvertTo-RelaySafeValue $property.Value }
-        return $copy
-    }
-    return $Value
+function ConvertTo-RelaySafeJson {
+    <# ConvertTo-Json экранирует управляющие символы и может экранировать
+       одиночные UTF-16 суррогаты. Чистим и сырые символы, и их \uXXXX форму
+       до UTF-8/RPC, сохраняя корректные пары суррогатов. #>
+    param([AllowNull()][string]$Json)
+    if ($null -eq $Json) { return '' }
+    $safe = ConvertTo-RelaySafeText $Json
+    $safe = [regex]::Replace($safe, '(?<!\\)\\uD[89AB][0-9A-F]{2}(?!\\uD[C-F][0-9A-F]{2})', '?', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    $safe = [regex]::Replace($safe, '(?<!\\)(?<!\\uD[89AB][0-9A-F]{2})\\uD[C-F][0-9A-F]{2}', '?', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    $safe = [regex]::Replace($safe, '(?<!\\)\\u00(?:0[0-8B]|0C|0E-1F)', '?', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    $safe = [regex]::Replace($safe, '(?<!\\)\\uFFFD', '?', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    return $safe
 }
 
 function Send-StepLog {
@@ -90,8 +81,8 @@ function Save-PendingReports {
         return
     }
     try {
-        $safe = ConvertTo-RelaySafeValue @($script:PendingReports)
-        $json = ConvertTo-Json -InputObject $safe -Depth 30
+        $json = ConvertTo-Json -InputObject $script:PendingReports -Depth 30
+        $json = ConvertTo-RelaySafeJson $json
         Write-Text -Path $path -Text $json
     } catch { Log ('pending reports не сохранены: ' + $_.Exception.Message) 'warn' }
 }
