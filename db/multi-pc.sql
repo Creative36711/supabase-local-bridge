@@ -8,6 +8,11 @@ alter table relay_hosts add column if not exists approved boolean not null defau
 -- сбое. Колонка добавляется, данные задач не трогаются.
 alter table relay_tasks add column if not exists continue_on_error boolean not null default false;
 
+
+-- Заголовок шага храним отдельно от action: иначе SQL-запросы к журналу
+-- прогресса с `title` падают с 42703. Старые записи остаются с NULL.
+alter table relay_steps add column if not exists title text;
+
 -- версия схемы: единственный способ узнать, что аккаунт Supabase отстал от
 -- кода моста. Код объявляет свою в bridge/version.json (поле schema).
 create table if not exists relay_schema (
@@ -315,6 +320,34 @@ alter table relay_tasks add constraint relay_tasks_status_check
 
 -- relay_report должен принимать этот статус, иначе мост не сможет отчитаться
 -- и задача осталась бы в claimed до повторного выполнения.
+-- Пересоздаём relay_step с необязательным p_title в конце, сохраняя совместимость
+-- со старыми мостами, которые пока не передают это поле.
+drop function if exists relay_step(text, text, uuid, text, text, text, int);
+create or replace function relay_step(
+    p_token  text,
+    p_host   text,
+    p_task   uuid,
+    p_action text,
+    p_status text,
+    p_output text default null,
+    p_ms     int default null,
+    p_title  text default null
+) returns boolean
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+    if not relay_authorize(p_token, p_host) then return false; end if;
+    -- шаг пишет только тот, кто держит задачу; заодно продлеваем аренду
+    update relay_tasks set claimed_at = now()
+     where id = p_task and status = 'claimed' and claimed_by = p_host;
+    if not found then return false; end if;
+    insert into relay_steps (task_id, hostname, action, status, output, ms, title)
+    values (p_task, p_host, p_action, p_status, left(coalesce(p_output, ''), 20000), p_ms, nullif(p_title, ''));
+    return true;
+end;
+$$;
+revoke all on function relay_step(text, text, uuid, text, text, text, int, text) from public;
+grant execute on function relay_step(text, text, uuid, text, text, text, int, text) to anon;
+
 create or replace function relay_report(
     p_token  text,
     p_host   text,
@@ -347,10 +380,10 @@ revoke all on function relay_report(text, text, uuid, text, jsonb, text) from pu
 grant execute on function relay_report(text, text, uuid, text, jsonb, text) to anon;
 
 
--- Отметка схемы: ставится, когда весь файл применился. 3 — версия из
+-- Отметка схемы: ставится, когда весь файл применился. 4 — версия из
 -- bridge/version.json (поле schema). Меняются только вместе.
 insert into relay_schema (id, version, applied_at)
-values (1, 3, now())
+values (1, 4, now())
 on conflict (id) do update set version = excluded.version, applied_at = now();
 
 notify pgrst, 'reload schema';

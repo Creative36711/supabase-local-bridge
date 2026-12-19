@@ -99,6 +99,13 @@ class RoundTripTests(unittest.TestCase):
         self.assertIn("p_host := 'PC-1'", sql)
         self.assertIn("p_title := 't'", sql)
         self.assertIn("p_created_by := 'me'", sql)
+        self.assertNotIn("p_continue_on_error", sql)
+
+    def test_continue_on_error_flag(self):
+        steps = [{"action": "ps", "code": "1"}]
+        sql = mod.build_dispatch_sql(steps, continue_on_error=True)
+        self.assertIn("p_continue_on_error := true", sql)
+        self.assertEqual(json.loads(extract_literal(sql, "p_steps")), steps)
 
 
 class ValidationTests(unittest.TestCase):
@@ -134,9 +141,11 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "steps.json"
             path.write_text(json.dumps(steps, ensure_ascii=False), encoding="utf-8")
-            res = self.run_cli([str(path), "--host", "PC-1", "--title", "тест"])
+            res = self.run_cli([str(path), "--host", "PC-1", "--title", "тест",
+                            "--continue-on-error"])
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(extract_literal(res.stdout, "p_steps")), steps)
+        self.assertIn("p_continue_on_error := true", res.stdout)
 
     def test_cli_stdin(self):
         steps = [{"action": "ps", "code": COMPLEX}]

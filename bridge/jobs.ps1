@@ -900,10 +900,29 @@ function Read-RelayJobLogText {
     $result.bytes = $info.Length
     if ($info.Length -le 0) { return $result }
 
+    # BOM-и важнее outputEncoding: wsl.exe и другие процессы могут писать
+    # UTF-16 даже когда шаг оставил стандартное ожидание UTF-8.
+    $encoding = Get-RelayJobEncoding $CodePage
+    $bomLength = 0
+    $prefix = New-Object byte[] 3
+    $prefixStream = New-Object IO.FileStream($LogPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try { $prefixRead = $prefixStream.Read($prefix, 0, 3) } finally { $prefixStream.Dispose() }
+    if ($prefixRead -ge 2 -and $prefix[0] -eq 0xFF -and $prefix[1] -eq 0xFE) {
+        $encoding = [Text.Encoding]::Unicode; $bomLength = 2
+    } elseif ($prefixRead -ge 2 -and $prefix[0] -eq 0xFE -and $prefix[1] -eq 0xFF) {
+        $encoding = [Text.Encoding]::BigEndianUnicode; $bomLength = 2
+    } elseif ($prefixRead -ge 3 -and $prefix[0] -eq 0xEF -and $prefix[1] -eq 0xBB -and $prefix[2] -eq 0xBF) {
+        $encoding = New-Object Text.UTF8Encoding($false); $bomLength = 3
+    }
+
     $limit = 524288
     $take = [int64]$limit
     if ($info.Length -lt $take) { $take = $info.Length }
     $start = $info.Length - $take
+    if ($bomLength -eq 2 -and $start -gt $bomLength -and (($start - $bomLength) % 2) -ne 0) {
+        $start++
+        $take = $info.Length - $start
+    }
     $buffer = New-Object byte[] ([int]$take)
     $stream = New-Object IO.FileStream($LogPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
     try {
@@ -922,7 +941,12 @@ function Read-RelayJobLogText {
         }
     } finally { $stream.Dispose() }
 
-    $text = (Get-RelayJobEncoding $CodePage).GetString($buffer)
+    if ($start -eq 0 -and $bomLength -gt 0 -and $buffer.Length -ge $bomLength) {
+        $trimmed = New-Object byte[] ($buffer.Length - $bomLength)
+        [Array]::Copy($buffer, $bomLength, $trimmed, 0, $trimmed.Length)
+        $buffer = $trimmed
+    }
+    $text = $encoding.GetString($buffer)
     if ($start -gt 0) {
         $cut = $text.IndexOf("`n")
         if ($cut -ge 0) { $text = $text.Substring($cut + 1) }
@@ -1051,7 +1075,7 @@ function Wait-RelayJob {
             $output = $note
             if ($tail.text.Trim()) { $output = $tail.text + "`n" + $note }
             try {
-                $null = Send-StepLog -TaskId $script:CurrentTaskId -Action $Action -Status 'progress' -Output $output -Ms ([int]((Get-Date) - $started).TotalMilliseconds)
+                $null = Send-StepLog -TaskId $script:CurrentTaskId -Action $Action -Status 'progress' -Output $output -Ms ([int]((Get-Date) - $started).TotalMilliseconds) -Title $script:CurrentStepTitle
             } catch { }
             $lastProgress = $now
         }

@@ -102,8 +102,10 @@ create table if not exists relay_steps (
     status     text,                                   -- ok/error/timeout/progress
     output     text,
     ms         int,
+    title      text,
     created_at timestamptz not null default now()
 );
+alter table relay_steps add column if not exists title text;
 create index if not exists relay_steps_task_idx on relay_steps (task_id, id);
 
 -- файлы песочница -> ПК (шаг file)
@@ -317,6 +319,8 @@ end;
 $$;
 
 -- Шаг выполнен: пишем в журнал сразу, не дожидаясь конца задачи.
+-- Снимаем старую сигнатуру до создания новой, чтобы PostgREST не видел overload.
+drop function if exists relay_step(text, text, uuid, text, text, text, int);
 create or replace function relay_step(
     p_token  text,
     p_host   text,
@@ -324,7 +328,8 @@ create or replace function relay_step(
     p_action text,
     p_status text,
     p_output text default null,
-    p_ms     int default null
+    p_ms     int default null,
+    p_title  text default null
 ) returns boolean
 language plpgsql security definer set search_path = public, extensions as $$
 begin
@@ -333,8 +338,8 @@ begin
     update relay_tasks set claimed_at = now()
      where id = p_task and status = 'claimed' and claimed_by = p_host;
     if not found then return false; end if;
-    insert into relay_steps (task_id, hostname, action, status, output, ms)
-    values (p_task, p_host, p_action, p_status, left(coalesce(p_output, ''), 20000), p_ms);
+    insert into relay_steps (task_id, hostname, action, status, output, ms, title)
+    values (p_task, p_host, p_action, p_status, left(coalesce(p_output, ''), 20000), p_ms, nullif(p_title, ''));
     return true;
 end;
 $$;
@@ -447,7 +452,7 @@ revoke all on function relay_enroll(text, text, text, text, text, jsonb) from pu
 revoke all on function relay_hello(text, text, text, text, jsonb) from public;
 revoke all on function relay_bye(text, text) from public;
 revoke all on function relay_claim(text, text) from public;
-revoke all on function relay_step(text, text, uuid, text, text, text, int) from public;
+revoke all on function relay_step(text, text, uuid, text, text, text, int, text) from public;
 revoke all on function relay_report(text, text, uuid, text, jsonb, text) from public;
 revoke all on function relay_blob_get(text, text, text) from public;
 revoke all on function relay_upload_put(text, text, uuid, text, text) from public;
@@ -457,7 +462,7 @@ grant execute on function relay_enroll(text, text, text, text, text, jsonb) to a
 grant execute on function relay_hello(text, text, text, text, jsonb) to anon;
 grant execute on function relay_bye(text, text) to anon;
 grant execute on function relay_claim(text, text) to anon;
-grant execute on function relay_step(text, text, uuid, text, text, text, int) to anon;
+grant execute on function relay_step(text, text, uuid, text, text, text, int, text) to anon;
 grant execute on function relay_report(text, text, uuid, text, jsonb, text) to anon;
 grant execute on function relay_blob_get(text, text, text) to anon;
 grant execute on function relay_upload_put(text, text, uuid, text, text) to anon;
@@ -477,7 +482,7 @@ grant execute on function relay_schema_version() to anon;
 --
 -- 3) забрать результат:
 --    select id, status, result, error from relay_tasks order by created_at desc limit 5;
---    select action, status, ms, left(output, 400) from relay_steps
+--    select title, action, status, ms, left(output, 400) from relay_steps
 --     where task_id = '<id>' order by id;
 --
 -- 4) положить файл для шага file:
@@ -591,10 +596,10 @@ grant execute on function relay_dispatch(jsonb,text,text,text,boolean) to servic
 -- Отметка схемы. Ставится последней строкой файла: если применить его
 -- наполовину (обрыв, ошибка), версия останется прежней, и мост об этом скажет,
 -- вместо того чтобы молча работать на полусхеме.
--- 3 — версия из bridge/version.json (поле schema). Меняются только вместе.
+-- 4 — заголовки шагов в relay_steps и RPC relay_step. Меняются вместе с bridge/version.json.
 -- ============================================================================
 insert into relay_schema (id, version, applied_at)
-values (1, 3, now())
+values (1, 4, now())
 on conflict (id) do update set version = excluded.version, applied_at = now();
 
 notify pgrst, 'reload schema';

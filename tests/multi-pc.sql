@@ -21,6 +21,7 @@ begin
     assert not has_function_privilege('authenticated','relay_dispatch(jsonb,text,text,text,boolean)','execute');
     assert not has_function_privilege('anon','relay_authorize(text,text)','execute');
     assert has_function_privilege('anon','relay_register(text,text,text,text,jsonb)','execute');
+    assert has_function_privilege('anon','relay_step(text,text,uuid,text,text,text,integer,text)','execute');
     assert (relay_register(a, ta)->>'ok')::boolean;
     assert (relay_register(b, tb)->>'ok')::boolean;
     assert (relay_register(a, ta)->>'ok')::boolean, 'registration must be idempotent';
@@ -48,6 +49,8 @@ begin
     assert not exists(select 1 from relay_claim(tb,b)), 'wrong host took targeted task';
     select * into second_job from relay_claim(ta,a);
     assert second_job.id = job.id;
+    assert relay_step(ta,a,job.id,'ps','progress','step output',12,'проверка заголовка');
+    assert (select title = 'проверка заголовка' from relay_steps where task_id = job.id and status = 'progress');
     assert (select state = 'busy' from relay_computers where hostname = a);
     second_job := relay_dispatch('[{"action":"ps","code":"hostname"}]', null, null, null, true);
     assert second_job.target_host = b, 'dispatch must prefer idle host';
