@@ -181,7 +181,7 @@ function Check-CoreFunctions {
         $result = Invoke-Task -Local -Task $task
         if ($result.status -eq 'ok' -and $result.steps[0].title -eq 'smoke title') {
             Pass 'step title: сохраняется в локальном result'
-        } else { throw ('result status/title: ' + $result.status + '/' + $result.steps[0].title) }
+        } else { throw ('result status/title/output: ' + $result.status + '/' + $result.steps[0].title + '/' + $result.steps[0].output) }
     } catch { Fail ('step title result: ' + $_.Exception.Message) }
 
     try {
@@ -222,7 +222,7 @@ function Check-CoreFunctions {
         if (@($script:PendingReports).Count -eq 1 -and $script:PendingReports[0].task -eq 'smoke-task' -and
             $script:PendingReports[0].result.steps[0].output -eq 'сохранено') {
             Pass 'pending report: сохраняется и переживает перезапуск'
-        } else { throw 'неверное содержимое сохранённого отчёта' }
+        } else { throw ('неверное содержимое сохранённого отчёта: ' + (ConvertTo-Json -InputObject $script:PendingReports -Depth 20 -Compress)) }
         $script:PendingReports = @()
         Save-PendingReports
     } catch { Fail ('pending report persistence: ' + $_.Exception.Message) }
