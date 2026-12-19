@@ -46,15 +46,15 @@ function ConvertTo-RelaySafeValue {
         foreach ($key in $Value.Keys) { $copy[[string]$key] = ConvertTo-RelaySafeValue $Value[$key] }
         return $copy
     }
+    if ($Value -is [Collections.IList]) {
+        $copy = New-Object object[] $Value.Count
+        for ($i = 0; $i -lt $Value.Count; $i++) { $copy[$i] = ConvertTo-RelaySafeValue $Value[$i] }
+        return ,$copy
+    }
     if ($Value -is [pscustomobject]) {
         $copy = @{}
         foreach ($property in $Value.PSObject.Properties) { $copy[$property.Name] = ConvertTo-RelaySafeValue $property.Value }
         return $copy
-    }
-    if ($Value -is [Array]) {
-        $copy = New-Object object[] $Value.Length
-        for ($i = 0; $i -lt $Value.Length; $i++) { $copy[$i] = ConvertTo-RelaySafeValue $Value[$i] }
-        return ,$copy
     }
     return $Value
 }

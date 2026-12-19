@@ -177,11 +177,13 @@ function Check-CoreFunctions {
     } catch { Fail ('RPC sanitizer: ' + $_.Exception.Message) }
 
     try {
-        $task = @{ steps = @(@{ action = 'ps'; code = "'step title smoke'"; title = 'smoke title' }) }
+        $titlePath = Join-Path $script:HomeDir 'title-smoke.txt'
+        $task = @{ steps = @(@{ action = 'file'; path = $titlePath; content = 'step title smoke'; title = 'smoke title' }) }
         $result = Invoke-Task -Local -Task $task
-        if ($result.status -eq 'ok' -and $result.steps[0].title -eq 'smoke title') {
+        if ($result.status -eq 'ok' -and $result.steps[0].title -eq 'smoke title' -and (Test-Path $titlePath)) {
             Pass 'step title: сохраняется в локальном result'
         } else { throw ('result status/title/output: ' + $result.status + '/' + $result.steps[0].title + '/' + $result.steps[0].output) }
+        Remove-Item $titlePath -Force -ErrorAction SilentlyContinue
     } catch { Fail ('step title result: ' + $_.Exception.Message) }
 
     try {
