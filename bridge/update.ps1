@@ -150,6 +150,9 @@ function Test-RelayManagedPath {
     if ($script:RelayKeepDirs -contains $first) { return $false }
     if ($parts.Count -eq 1) {
         if ($script:RelayManagedRoots -contains $parts[0]) { return $true }
+        # Батники профилей создаются на ПК через add-profile.bat: обновление
+        # не должно их удалять как «исчезнувшие из репозитория».
+        if ($parts[0] -match '^start-[A-Za-z0-9][A-Za-z0-9_-]*\.bat$') { return $false }
         return $parts[0].ToLowerInvariant().EndsWith('.bat')
     }
     return ($script:RelayManagedDirs -contains $first)

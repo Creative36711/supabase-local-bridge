@@ -592,14 +592,41 @@ $$;
 revoke all on function relay_dispatch(jsonb,text,text,text,boolean) from public, anon, authenticated;
 grant execute on function relay_dispatch(jsonb,text,text,text,boolean) to service_role;
 
+-- Ожидание результата одной задачи за один вызов коннектора: вместо серии
+-- опросов relay_tasks агент вызывает relay_wait(id, 45) и получает строку
+-- задачи сразу, как только она перешла из queued/claimed в терминальный статус.
+-- Только service_role: publishable-ключ не должен удерживать соединение БД.
+create or replace function relay_wait(p_task uuid, p_seconds int default 30)
+returns setof relay_tasks
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+    secs int := least(greatest(coalesce(p_seconds, 30), 1), 60);
+    row relay_tasks;
+begin
+    for i in 1..secs loop
+        select * into row from relay_tasks where id = p_task;
+        if not found then return; end if;
+        if row.status not in ('queued', 'claimed') then
+            return query select row;
+            return;
+        end if;
+        perform pg_sleep(1);
+    end loop;
+    select * into row from relay_tasks where id = p_task;
+    return query select row;
+end;
+$$;
+revoke all on function relay_wait(uuid, int) from public, anon, authenticated;
+grant execute on function relay_wait(uuid, int) to service_role;
+
 -- ============================================================================
 -- Отметка схемы. Ставится последней строкой файла: если применить его
 -- наполовину (обрыв, ошибка), версия останется прежней, и мост об этом скажет,
 -- вместо того чтобы молча работать на полусхеме.
--- 4 — заголовки шагов в relay_steps и RPC relay_step. Меняются вместе с bridge/version.json.
+-- 5 — заголовки шагов, RPC relay_step и relay_wait. Меняются вместе с bridge/version.json.
 -- ============================================================================
 insert into relay_schema (id, version, applied_at)
-values (1, 4, now())
+values (1, 5, now())
 on conflict (id) do update set version = excluded.version, applied_at = now();
 
 notify pgrst, 'reload schema';

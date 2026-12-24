@@ -312,7 +312,7 @@ select action, status, ms, left(output, 300) from relay_steps
 -- 4. итог; status = 'timeout' значит «шаг продолжает работать», а
 --    result -> 'jobs' даёт id заданий для шага action 'job'
 select status, error, result -> 'steps', result -> 'jobs'
-  from relay_tasks where id = '<id>';
+  from relay_wait('<id>', 45);
 
 -- 5. забрать файл, отданный шагом pull
 select name, body from relay_uploads order by id desc limit 5;

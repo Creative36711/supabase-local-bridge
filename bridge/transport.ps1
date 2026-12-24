@@ -50,6 +50,42 @@ function ConvertTo-RelaySafeJson {
     return $safe
 }
 
+function ConvertTo-CompactTaskResult {
+    <# Полный результат нужен локальным проверкам, но в relay_tasks.result он
+       дублировал relay_steps: каждый шаг хранил output до MaxOutput символов.
+       В канал уходит сводка: статус, машина, времена, короткий список шагов,
+       id заданий и вывод последнего/ошибочного шага. Остальные шаги читаются
+       из relay_steps по task_id. #>
+    param($Result)
+    if ($null -eq $Result) { return $null }
+    $steps = @()
+    $output = ''
+    foreach ($s in @($Result.steps)) {
+        if ($null -eq $s) { continue }
+        $item = [ordered]@{ action = [string]$s.action; status = [string]$s.status }
+        if ($s.title) { $item.title = [string]$s.title }
+        if ($s.job) { $item.job = [string]$s.job }
+        if ($null -ne $s.ms) { $item.ms = [int]$s.ms }
+        $steps += $item
+        $text = [string]$s.output
+        if ($text) { $output = $text }
+    }
+    $compact = [ordered]@{
+        host    = [string]$Result.host
+        agent   = [string]$Result.agent
+        started = [string]$Result.started
+        finished = [string]$Result.finished
+        status  = [string]$Result.status
+        steps   = $steps
+    }
+    if ($Result.jobs) { $compact.jobs = $Result.jobs }
+    if ($output) {
+        if ($output.Length -gt 6000) { $output = $output.Substring(0, 6000) + "`n...[обрезано]" }
+        $compact.output = $output
+    }
+    return $compact
+}
+
 function Send-StepLog {
     param([string]$TaskId, [string]$Action, [string]$Status, [string]$Output, [int]$Ms, [string]$Title = '')
     try {

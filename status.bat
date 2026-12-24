@@ -7,7 +7,7 @@ if not exist "bridge\bridge.ps1" (
     pause
     exit /b 1
 )
-powershell -NoProfile -ExecutionPolicy Bypass -File "bridge\bridge.ps1" status
+powershell -NoProfile -ExecutionPolicy Bypass -File "bridge\bridge.ps1" status %*
 echo.
 pause
 endlocal

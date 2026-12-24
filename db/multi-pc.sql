@@ -380,10 +380,37 @@ revoke all on function relay_report(text, text, uuid, text, jsonb, text) from pu
 grant execute on function relay_report(text, text, uuid, text, jsonb, text) to anon;
 
 
--- Отметка схемы: ставится, когда весь файл применился. 4 — версия из
+-- Ожидание результата одной задачи за один вызов коннектора: вместо серии
+-- опросов relay_tasks агент вызывает relay_wait(id, 45) и получает строку
+-- задачи сразу, как только она перешла из queued/claimed в терминальный статус.
+-- Только service_role: publishable-ключ не должен удерживать соединение БД.
+create or replace function relay_wait(p_task uuid, p_seconds int default 30)
+returns setof relay_tasks
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+    secs int := least(greatest(coalesce(p_seconds, 30), 1), 60);
+    row relay_tasks;
+begin
+    for i in 1..secs loop
+        select * into row from relay_tasks where id = p_task;
+        if not found then return; end if;
+        if row.status not in ('queued', 'claimed') then
+            return query select row;
+            return;
+        end if;
+        perform pg_sleep(1);
+    end loop;
+    select * into row from relay_tasks where id = p_task;
+    return query select row;
+end;
+$$;
+revoke all on function relay_wait(uuid, int) from public, anon, authenticated;
+grant execute on function relay_wait(uuid, int) to service_role;
+
+-- Отметка схемы: ставится, когда весь файл применился. 5 — версия из
 -- bridge/version.json (поле schema). Меняются только вместе.
 insert into relay_schema (id, version, applied_at)
-values (1, 4, now())
+values (1, 5, now())
 on conflict (id) do update set version = excluded.version, applied_at = now();
 
 notify pgrst, 'reload schema';

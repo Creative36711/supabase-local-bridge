@@ -29,14 +29,20 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('setup', 'run', 'stop', 'status', 'selftest', 'update', 'auto', 'restore', 'plugins', 'task')]
+    [ValidateSet('setup', 'run', 'stop', 'status', 'selftest', 'update', 'auto', 'restore', 'plugins', 'task', 'profile-add')]
     [string]$Mode = 'setup',
 
     # режим task: путь к локальному JSON с шагами (проверка без канала)
     [string]$TaskFile = '',
 
+    # профиль = отдельный канал Supabase на этом ПК (по умолчанию RELAY_PROFILE)
+    [string]$Profile = '',
+
     # меньше вывода в консоль (файл-лог пишется всегда)
-    [switch]$Quiet
+    [switch]$Quiet,
+
+    # для status и stop: обработать все профили сразу
+    [switch]$All
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,20 +50,16 @@ $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
 
 $script:RelayVersion = ''   # заполняется из bridge/version.json ниже
-$script:HomeDir      = Join-Path $env:USERPROFILE 'relay'
-$script:LogDir       = Join-Path $script:HomeDir 'logs'
-$script:LogFile      = Join-Path $script:LogDir 'bridge.log'
-$script:ConfigFile   = Join-Path $script:HomeDir 'config.json'
-$script:TokenFile    = Join-Path $script:HomeDir 'channel.token'
-$script:SessionFile  = Join-Path $script:HomeDir 'session.json'
-$script:MigratedFile = Join-Path $script:HomeDir 'migrated.flag'
-$script:MutexName    = 'relay-agent'
-$script:MaxOutput    = 12000
+$script:MaxOutput    = 6000
 
 # корень рабочей копии = родитель каталога bridge
 $script:RepoDir = $PSScriptRoot
 if ($script:RepoDir) { $script:RepoDir = Split-Path -Parent $script:RepoDir }
 if (-not $script:RepoDir) { $script:RepoDir = (Get-Location).Path }
+
+. (Join-Path $PSScriptRoot 'profiles.ps1')
+if (-not $Profile) { $Profile = [string]$env:RELAY_PROFILE }
+$null = Initialize-RelayProfile $Profile
 
 $script:HostId  = $env:COMPUTERNAME
 if (-not $script:HostId) { try { $script:HostId = [Environment]::MachineName } catch { $script:HostId = 'unknown' } }
@@ -233,7 +235,7 @@ function Get-Channel {
     if ($script:Channel) { return $script:Channel }
     $doc = Read-Json $script:ConfigFile
     if (-not $doc -or -not $doc.channel_url -or -not $doc.channel_key) {
-        throw 'не настроен Supabase: запусти start.bat и укажи URL и publishable key проекта personal'
+        throw ('не настроен Supabase: запусти start.bat для профиля ' + $script:ProfileName + ' и укажи URL и publishable key')
     }
     $url = ConvertTo-ChannelUrl ([string]$doc.channel_url)
     if (-not $url) {
@@ -253,7 +255,7 @@ function Set-ChannelConfig {
     $existing = Read-Json $script:ConfigFile
     if ($existing -and $existing.channel_url -and $existing.channel_key) { return }
     if ($script:Quiet) { throw 'нет локальной конфигурации Supabase; запусти start.bat интерактивно' }
-    Head 'Настройка своего Supabase проекта personal'
+    Head ('Настройка Supabase для профиля ' + $script:ProfileName)
     Say '  В Supabase открой Project Settings -> API и скопируй Project URL'
     Say '  и publishable key (sb_publishable_...). Не используй secret/service_role.'
     Say '  Адрес можно вставлять как есть: хвост /rest/v1/ отбрасывается автоматически.'
@@ -379,6 +381,7 @@ function Send-Report {
     param([string]$TaskId, [string]$Status, $Result, [string]$ErrorText, [switch]$Quiet)
     if (@('ok', 'error', 'rejected', 'timeout') -notcontains $Status) { $Status = 'error' }
     $token = Get-Token
+    $compact = ConvertTo-CompactTaskResult $Result
     for ($i = 0; $i -lt 3; $i++) {
         try {
             $ok = Invoke-Rpc -Fn 'relay_report' -Body @{
@@ -386,7 +389,7 @@ function Send-Report {
                 p_host   = $script:HostId
                 p_task   = $TaskId
                 p_status = $Status
-                p_result = $Result
+                p_result = $compact
                 p_error  = $ErrorText
             }
             return $ok
@@ -417,7 +420,8 @@ function Add-PendingReport {
     param([string]$TaskId, [string]$Status, $Result, [string]$ErrorText)
     if (-not $script:PendingReports) { Load-PendingReports }
     $rest = @($script:PendingReports | Where-Object { $_.task -ne $TaskId })
-    $script:PendingReports = $rest + @(@{ task = $TaskId; status = $Status; result = $Result; error = $ErrorText; tries = 0 })
+    $compact = ConvertTo-CompactTaskResult $Result
+    $script:PendingReports = $rest + @(@{ task = $TaskId; status = $Status; result = $compact; error = $ErrorText; tries = 0 })
     Save-PendingReports
 }
 
@@ -1342,6 +1346,7 @@ function Mode-Run {
             Write-Host ''
             Say ('  relay ' + $script:RelayVersion + ' (схема ' + $script:SchemaNeed + ')') 'White'
             Say ('  ПК:      ' + $script:HostId) 'Gray'
+            Say ('  профиль: ' + $script:ProfileName) 'Gray'
             Say ('  канал:   ' + $ch.url) 'Gray'
             $names = @($script:Plugins | ForEach-Object { $_.id })
             $ptext = 'нет'
@@ -1491,9 +1496,8 @@ function Mode-Stop {
     Head 'остановка'
     $killed = 0
     try {
-        $procs = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction Stop |
-                   Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine -match 'bridge\.ps1' })
-        foreach ($p in $procs) {
+        $targets = Get-RelayStopTargets -ProfileName $script:ProfileName -All:$All
+        foreach ($p in $targets) {
             try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop; $killed++ } catch { }
         }
     } catch { }
@@ -1512,20 +1516,21 @@ function Mode-Stop {
         }
     }
 
-    try { Send-Bye } catch { }
-    Set-Session -Open $false
-    Ok 'сессия закрыта: сервер больше не выдаёт этому ПК задачи'
+    $scope = Close-RelayProfileSession -All:$All
+    Ok ('сессия закрыта (' + $scope + '): сервер больше не выдаёт этому ПК задачи')
     return 0
 }
 
 function Mode-Status {
+    if ($All) { return (Show-AllRelayProfiles) }
     Say ''
     Say ('  relay ' + $script:RelayVersion + ' — состояние') 'White'
     Say '  ----------------------' 'DarkGray'
 
+    Say ('  профиль:    ' + $script:ProfileName) 'Gray'
     Say ('  ПК:         ' + $script:HostId) 'Gray'
     Say ('  рабочая копия: ' + $script:RepoDir) 'Gray'
-    Say ('  профиль:    ' + $script:HomeDir) 'Gray'
+    Say ('  каталог:    ' + $script:HomeDir) 'Gray'
     if ([IO.File]::Exists($script:ConfigFile)) { Ok 'конфиг на месте' } else { Warn 'конфиг не создан (setup не проходил)' }
 
     $token = (Read-Text $script:TokenFile).Trim()
@@ -1712,6 +1717,7 @@ try {
         'auto'     { exit (Mode-Auto) }
         'restore'  { exit (Mode-Restore) }
         'plugins'  { exit (Mode-Plugins) }
+        'profile-add' { exit (Invoke-RelayProfileAdd) }
         'task'     { exit (Mode-Task) }
     }
 } catch {
