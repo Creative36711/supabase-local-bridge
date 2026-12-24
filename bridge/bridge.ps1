@@ -42,7 +42,10 @@ param(
     [switch]$Quiet,
 
     # для status и stop: обработать все профили сразу
-    [switch]$All
+    [switch]$All,
+
+    # для update: применить main, даже если в .git есть локальные правки
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
@@ -1645,7 +1648,7 @@ function Mode-Plugins {
 
 function Mode-Update {
     Head 'обновление'
-    return (Show-RelayUpdate)
+    return (Show-RelayUpdate -Force:$Force)
 }
 
 function Mode-Auto {
