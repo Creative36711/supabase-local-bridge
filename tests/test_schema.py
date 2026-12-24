@@ -16,7 +16,7 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(sorted(set(functions)), sorted([
             'relay_authorize', 'relay_enroll', 'relay_hello', 'relay_bye',
             'relay_claim', 'relay_step', 'relay_register', 'relay_dispatch', 'relay_report',
-            'relay_schema_version']))
+            'relay_wait', 'relay_schema_version']))
         for name in functions:
             pattern = r'create or replace function ' + name + r'\([\s\S]*?\n\$\$;'
             self.assertEqual(re.search(pattern, canonical).group(), re.search(pattern, upgrade).group(), name)

@@ -2,12 +2,36 @@
 
 ## Пользователю
 
-Каждому пользователю нужен собственный проект Supabase с именем `personal`.
-Примените `db/channel.sql` к нему через Supabase SQL Editor. На ПК достаточно
-запустить `start.bat` из скачанного публичного репозитория; GitHub Desktop,
-GitHub-аккаунт и `git clone` не нужны. При первом запуске введите Project URL и
-publishable key своего проекта (Supabase → Project Settings → API). Не вводите
-secret/service_role key. Значения хранятся только в `%USERPROFILE%\\relay\\config.json`.
+Каждому пользователю нужен собственный проект Supabase (имя может быть любым,
+`personal` — лишь соглашение, в коде имени нет). Примените `db/channel.sql` к
+нему через Supabase SQL Editor. На ПК достаточно запустить `start.bat` из
+скачанного публичного репозитория; GitHub Desktop, GitHub-аккаунт и `git clone`
+не нужны. При первом запуске введите Project URL и publishable key своего
+проекта (Supabase → Project Settings → API). Не вводите secret/service_role key.
+Значения хранятся только в `%USERPROFILE%\\relay\\config.json`. Запускайте окно с
+обычными правами, без «От имени администратора».
+
+## Несколько проектов на одном ПК
+
+Профиль = один Supabase-проект + один каталог состояния + одно окно. Код моста
+общий, копировать репозиторий на каждый проект не нужно:
+
+```
+%USERPROFILE%\relay\                 профиль default (personal, старая установка)
+%USERPROFILE%\relay\profiles\work\   профиль work
+```
+
+`add-profile.bat work` создаёт `start-work.bat`, который вызывает тот же
+`start.bat work`. Первый запуск нового батника спрашивает URL и publishable key
+этого проекта и сохраняет их в его `config.json`; `host.id`, `channel.token`,
+`session.json`, мьютекс, логи, `jobs\` и `pending-reports.json` у каждого
+профиля свои. Агент один раз подтверждает заявку `pending` в новом проекте.
+
+Можно открыть сразу несколько окон: `start.bat`, `start-work.bat`, `start-lab.bat`
+— три независимых агента с разными `hostname` и разными очередями Supabase.
+Чтобы временно подключить только один проект, запустите только его батник.
+`stop.bat work` закрывает только `work`, `stop.bat -All` — все профили,
+`status.bat -All` показывает состояние каждого.
 
 Оставьте окно открытым — это и есть активная сессия моста. Для обновления кода
 запустите `update.bat` или скачайте свежий публичный архив, затем снова запустите
@@ -31,7 +55,7 @@ secret/service_role key. Значения хранятся только в `%USE
 
 ```sql
 select hostname, machine_name, state, available, connected,
-       active_tasks, queued_tasks, last_seen, meta
+       active_tasks, queued_tasks, last_seen, meta->>'jobs_running' as jobs_running
 from relay_computers
 order by available desc, last_seen desc;
 ```
@@ -78,14 +102,23 @@ select id, target_host, status from relay_dispatch(
 Если ПК отключился уже после постановки, задача остаётся адресованной ему и ждёт
 возврата. Автоматического переноса локальных файлов/профилей на другую машину нет.
 
-Результат читается строго по полученному id:
+Результат читается строго по полученному id одним вызовом
+(экономит серию опросов; до 60 секунд ожидания):
 
 ```sql
+select status, target_host, claimed_by, result, error
+from relay_wait('<id>', 45);
+-- если коннектор прервал ожидание, дочитать:
 select status, target_host, claimed_by, result, error
 from relay_tasks where id = '<id>';
 select action, status, output from relay_steps
 where task_id = '<id>' order by id;
 ```
+
+`result` — компактная сводка: `status`, `host`, `steps` (action/status/title/job
+без полного вывода), `jobs` и `output` (вывод последнего/ошибочного шага,
+до 6000 символов). Полный вывод каждого шага лежит в `relay_steps`, а не
+дублируется в `result`.
 
 Работа по существу остаётся прежней: команды, скрипты, файлы, браузерные инструменты
 выполняются на выбранном ПК под текущим пользователем Windows. Это не потоковое

@@ -218,6 +218,18 @@ SQL укажи `python tools/dispatch_sql.py steps.json --continue-on-error`, е
 
 Для больших файлов это дешевле, чем гонять их через канал.
 
+Необязательные поля `size` и `sha256` (64 hex) включают проверку целостности:
+файл скачивается во временный `.part` рядом с целью, размер и SHA-256 сверяются
+до переноса; при расхождении или ошибке сети временный файл удаляется, а цель
+(если была) остаётся нетронутой. Повтор того же файла с тем же `sha256` не
+вызывает загрузку и не меняет мtime. Существующий файл с другим содержимым не
+перезаписывается, пока не задан `"overwrite": true`. Разрешён только `https://`.
+
+Так же файл из workspace агента доставляется на ПК без base64 в задаче:
+`google_drive.upload_file(file_path=...)` → `make_public` → шаг `download` с
+URL вида `https://drive.google.com/uc?export=download&id=<id>` и `sha256`/`size`,
+посчитанными по локальным байтам, а затем удаление временного файла из Drive.
+
 ### `file` — записать файл на ПК
 
 Из текста шага:
@@ -312,7 +324,7 @@ select action, status, ms, left(output, 300) from relay_steps
 -- 4. итог; status = 'timeout' значит «шаг продолжает работать», а
 --    result -> 'jobs' даёт id заданий для шага action 'job'
 select status, error, result -> 'steps', result -> 'jobs'
-  from relay_tasks where id = '<id>';
+  from relay_wait('<id>', 45);
 
 -- 5. забрать файл, отданный шагом pull
 select name, body from relay_uploads order by id desc limit 5;

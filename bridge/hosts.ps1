@@ -6,9 +6,15 @@ function Initialize-ComputerIdentity {
     if ($saved) { $script:HostId = $saved; return }
     # Совместимость: уже зарегистрированные ПК продолжают работать под старым id.
     if (Get-Token) { return }
+    $suffix = ''
+    if ($script:ProfileName -and $script:ProfileName -ne 'default') {
+        $suffix = '-' + $script:ProfileName.Substring(0, [Math]::Min(12, $script:ProfileName.Length))
+    }
+    # 30 + '-' + 32 = 63: укладываемся в лимит relay_hosts.hostname (64).
     $prefix = $script:MachineName
-    if ($prefix.Length -gt 30) { $prefix = $prefix.Substring(0, 30) }
-    $script:HostId = $prefix + '-' + [guid]::NewGuid().ToString('N')
+    $maxBase = 30 - $suffix.Length
+    if ($prefix.Length -gt $maxBase) { $prefix = $prefix.Substring(0, $maxBase) }
+    $script:HostId = $prefix + $suffix + '-' + [guid]::NewGuid().ToString('N')
     Write-Text -Path $identityPath -Text $script:HostId
 }
 

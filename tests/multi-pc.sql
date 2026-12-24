@@ -21,6 +21,8 @@ begin
     assert not has_function_privilege('authenticated','relay_dispatch(jsonb,text,text,text,boolean)','execute');
     assert not has_function_privilege('anon','relay_authorize(text,text)','execute');
     assert has_function_privilege('anon','relay_register(text,text,text,text,jsonb)','execute');
+    assert not has_function_privilege('anon','relay_wait(uuid,integer)','execute');
+    assert has_function_privilege('service_role','relay_wait(uuid,integer)','execute');
     assert has_function_privilege('anon','relay_step(text,text,uuid,text,text,text,integer,text)','execute');
     assert (relay_register(a, ta)->>'ok')::boolean;
     assert (relay_register(b, tb)->>'ok')::boolean;
@@ -57,7 +59,9 @@ begin
     -- флаг читает мост; если он не доехал до строки задачи, задача остановится
     -- на первом же сбое, хотя в steps просили обратное
     assert second_job.continue_on_error, 'continue_on_error не доехал до задачи';
+    assert (select status = 'claimed' from relay_wait(job.id, 1));
     assert relay_report(ta,a,job.id,'ok','{}',null);
+    assert (select status = 'ok' from relay_wait(job.id, 1));
     assert (select state = 'idle' from relay_computers where hostname = a);
     update relay_hosts set last_seen = now() - interval '91 seconds' where hostname = b;
     assert (select not available and state = 'offline' from relay_computers where hostname = b);

@@ -17,8 +17,10 @@
          download и оба вида плагинов;
       5. провал шага останавливает задачу и даёт ненулевой код;
       6. status / plugins / stop запускаются и возвращают 0;
-      7. tools\shot.ps1 отвечает на -SelfTest (снимок без экрана и сети).
-      8. сложные строки (кавычки, слеши, переносы, кириллица) доходят до шагов без искажений.
+      7. tools\shot.ps1 отвечает на -SelfTest (снимок без экрана и сети);
+      8. сложные строки (кавычки, слеши, переносы, кириллица) доходят до шагов без искажений;
+      9. профили нескольких проектов на одном ПК: изоляция путей, мьютексов и остановки,
+         компактный отчёт задачи, адресность stop/status.
 
     Логи job-а на GitHub бывают недоступны, поэтому каждая проблема печатается
     ещё и как аннотация `::error title=win_smoke::` — она приходит в check-run и
@@ -129,6 +131,7 @@ function Check-Computers {
     Section 'идентичность нескольких ПК (без сети)'
     $originalName = $script:HostId
     try {
+        $script:ProfileName = 'default'
         Initialize-ComputerIdentity
         $firstId = $script:HostId
         if ($firstId.Length -le 64 -and $firstId -ne $originalName) { Pass 'новая установка: уникальный id' }
@@ -150,11 +153,21 @@ function Check-Computers {
         else { Fail 'неполная инвентаризация' }
         if ($inventory.schema_need -ge 1 -and $null -ne $inventory.schema_db) { Pass ('инвентаризация: схема БД ' + $inventory.schema_db + ' из ' + $inventory.schema_need) }
         else { Fail 'в meta ПК нет schema_need/schema_db' }
+        $script:Token = ''
+        if (Test-Path $script:TokenFile) { Remove-Item $script:TokenFile -Force }
+        if (Test-Path (Join-Path $script:HomeDir 'host.id')) { Remove-Item (Join-Path $script:HomeDir 'host.id') -Force }
+        $script:ProfileName = 'work'
+        Initialize-ComputerIdentity
+        if ($script:HostId -match '-work-[0-9a-f]{32}$' -and $script:HostId.Length -le 64) {
+            Pass 'профиль work: уникальный hostname с суффиксом'
+        } else { Fail ('hostname профиля: ' + $script:HostId) }
     } catch { Fail ('computers: ' + $_.Exception.Message) }
     finally {
+        $script:ProfileName = 'default'
         $script:HostId = $originalName
         $script:Token = ''
         if (Test-Path $script:TokenFile) { Remove-Item $script:TokenFile -Force }
+        if (Test-Path (Join-Path $script:HomeDir 'host.id')) { Remove-Item (Join-Path $script:HomeDir 'host.id') -Force }
     }
 }
 
@@ -312,6 +325,230 @@ function Invoke-BridgeCli {
     $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $script:BridgePath @Arguments 2>&1
     $code = $LASTEXITCODE
     return @{ code = $code; text = ($out | Out-String); lines = $out }
+}
+
+function Check-Profiles {
+    Section 'профили: изоляция на одном ПК и компактный отчёт'
+    $saved = @{
+        user = $env:USERPROFILE
+        home = $script:HomeDir
+        name = $script:ProfileName
+        root = $script:RepoDir
+        profiles = $script:ProfilesRoot
+        mutex = $script:MutexName
+        config = $script:ConfigFile
+        token = $script:TokenFile
+        session = $script:SessionFile
+        logdir = $script:LogDir
+        logfile = $script:LogFile
+        migrated = $script:MigratedFile
+    }
+    $tmp = Join-Path $script:TmpRoot ('profiles-' + [guid]::NewGuid().ToString('N'))
+    try {
+        New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+        $env:USERPROFILE = $tmp
+        # legacy-каталог остаётся профилем default: токен и одобренный ПК не теряются
+        New-Item -ItemType Directory -Path (Join-Path $tmp 'relay') -Force | Out-Null
+        Set-Content -Path (Join-Path $tmp 'relay\config.json') -Value '{}' -Encoding ASCII
+        $null = Initialize-RelayProfile 'personal'
+        if ($script:HomeDir -eq (Join-Path $tmp 'relay') -and $script:MutexName -eq 'relay-agent') {
+            Pass 'personal -> legacy default: тот же каталог и мьютекс'
+        } else { Fail ('legacy default: ' + $script:HomeDir + ' / ' + $script:MutexName) }
+
+        $null = Initialize-RelayProfile 'work'
+        $workHome = $script:HomeDir
+        $workToken = $script:TokenFile
+        $workMutex = $script:MutexName
+        if ($workHome -eq (Join-Path $tmp 'relay\profiles\work') -and $workMutex -eq 'relay-agent-work' -and
+            $workToken -eq (Join-Path $workHome 'channel.token')) {
+            Pass 'профиль work: отдельный каталог, токен и мьютекс'
+        } else { Fail ('профиль work: ' + $workHome + ' / ' + $workMutex + ' / ' + $workToken) }
+        Save-Token ('w' * 64)
+        $null = Initialize-RelayProfile 'lab'
+        $labToken = $script:TokenFile
+        $script:Token = ''
+        if ($labToken -ne $workToken -and -not (Test-Path $labToken)) {
+            Pass 'токены профилей изолированы'
+        } else { Fail 'токен одного профиля виден другому' }
+        if ($script:MutexName -eq 'relay-agent-lab' -and $script:SessionFile -eq (Join-Path $script:HomeDir 'session.json')) {
+            Pass 'сессия и мьютекс lab отдельны'
+        } else { Fail 'сессия и мьютекс lab не изолированы' }
+
+        # адресная остановка: не трогает чужие окна
+        function Get-CimInstance {
+            param([string]$Filter)
+            $b = 'powershell -NoProfile -File C:\relay\bridge.ps1 run -Profile '
+            return @(
+                [pscustomobject]@{ ProcessId = 1001; CommandLine = $b + 'default' },
+                [pscustomobject]@{ ProcessId = 1002; CommandLine = $b + 'work' },
+                [pscustomobject]@{ ProcessId = 1003; CommandLine = $b + 'lab' }
+            )
+        }
+        $onlyDefault = @(Get-RelayStopTargets -ProfileName 'default')
+        $onlyWork = @(Get-RelayStopTargets -ProfileName 'work')
+        $everything = @(Get-RelayStopTargets -All)
+        if ($onlyDefault.Count -eq 1 -and $onlyDefault[0].ProcessId -eq 1001 -and
+            $onlyWork.Count -eq 1 -and $onlyWork[0].ProcessId -eq 1002 -and $everything.Count -eq 3) {
+            Pass 'stop: адресность по профилю и режим -All'
+        } else { Fail ('stop targets: default=' + $onlyDefault.Count + ' work=' + $onlyWork.Count + ' all=' + $everything.Count) }
+        Remove-Item Function:Get-CimInstance -Force
+
+        # генератор тонкого батника: ASCII, CRLF, без BOM
+        $script:RepoDir = $tmp
+        if ((Add-RelayProfileLauncher -Name 'work') -eq 0) {
+            $batPath = Join-Path $tmp 'start-work.bat'
+            $bytes = [IO.File]::ReadAllBytes($batPath)
+            $text = [Text.Encoding]::ASCII.GetString($bytes)
+            if ($text.StartsWith('@echo off') -and $text -match 'call "%~dp0start\.bat" work' -and
+                $text -match "`r`n" -and -not ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF)) {
+                Pass 'add-profile.bat: создаёт ASCII CRLF батник без BOM'
+            } else { Fail ('созданный батник битый: ' + ($text -replace "`r`n", ' // ')) }
+        } else { Fail 'Add-RelayProfileLauncher вернул ошибку' }
+
+        # компактный отчёт: без дублирования вывода всех шагов
+        $full = [ordered]@{
+            host = 'PC'; agent = 'smoke'; started = 'a'; finished = 'b'; status = 'ok'
+            steps = @(
+                [ordered]@{ action = 'ps'; status = 'ok'; output = ('x' * 9000); ms = 10 }
+                [ordered]@{ action = 'exec'; status = 'ok'; output = 'последний вывод'; ms = 20; job = 'job-1' }
+            )
+        }
+        $compact = ConvertTo-CompactTaskResult $full
+        if ($null -eq $compact.steps[0].PSObject.Properties['output'] -and
+            $compact.output -eq 'последний вывод' -and $compact.steps[1].job -eq 'job-1' -and
+            $compact.status -eq 'ok') {
+            Pass 'компактный result: сводка шагов + один вывод'
+        } else { Fail ('компактный result: ' + (ConvertTo-Json -InputObject $compact -Depth 10 -Compress)) }
+        $single = ConvertTo-CompactTaskResult @{ status = 'ok'; steps = @(@{ action = 'ps'; status = 'ok'; output = ('y' * 9000) }) }
+        if ($single.output.Length -le 6020 -and $single.output.EndsWith('[обрезано]')) {
+            Pass 'компактный result: длинный вывод обрезается'
+        } else { Fail 'компактный result не обрезает длинный вывод' }
+    } catch { Fail ('профили: ' + $_.Exception.Message) }
+    finally {
+        Remove-Item Function:Get-CimInstance -Force -ErrorAction SilentlyContinue
+        $env:USERPROFILE = $saved.user
+        $script:HomeDir = $saved.home
+        $script:ProfileName = $saved.name
+        $script:RepoDir = $saved.root
+        $script:ProfilesRoot = $saved.profiles
+        $script:MutexName = $saved.mutex
+        $script:ConfigFile = $saved.config
+        $script:TokenFile = $saved.token
+        $script:SessionFile = $saved.session
+        $script:LogDir = $saved.logdir
+        $script:LogFile = $saved.logfile
+        $script:MigratedFile = $saved.migrated
+    }
+}
+
+function Check-Transfer {
+    Section 'download: целостность, идемпотентность и очистка'
+    $dir = Join-Path $script:TmpRoot 'transfer'
+    try {
+        if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $paths = @{}
+        $paths['utf8'] = Join-Path $dir 'fixture-utf8.txt'
+        [IO.File]::WriteAllBytes($paths['utf8'], ([Text.Encoding]::UTF8.GetPreamble() + [Text.Encoding]::UTF8.GetBytes("привет`r`nмир")))
+        $paths['bin'] = Join-Path $dir 'fixture-bin.dat'
+        $all = New-Object byte[] 256
+        for ($i = 0; $i -lt 256; $i++) { $all[$i] = [byte]$i }
+        [IO.File]::WriteAllBytes($paths['bin'], $all)
+        $paths['empty'] = Join-Path $dir 'fixture-empty.dat'
+        [IO.File]::WriteAllBytes($paths['empty'], (New-Object byte[] 0))
+        $fixtures = @{}
+        foreach ($kind in @('utf8', 'bin', 'empty')) {
+            $f = $paths[$kind]
+            $fixtures[$kind] = @{
+                path = $f
+                size = (Get-Item -LiteralPath $f).Length
+                sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLowerInvariant()
+                bytes = [IO.File]::ReadAllBytes($f)
+            }
+        }
+
+        # Подменяем только сетевой вызов: байты берём из локальных фикстур.
+        $script:DownloadCalls = 0
+        $script:DownloadFixture = $paths['utf8']
+        $script:DownloadFail = $false
+        function Invoke-WebRequest {
+            param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing, [int]$TimeoutSec = 0)
+            $script:DownloadCalls++
+            if ($script:DownloadFail) { throw 'simulated network error' }
+            [IO.File]::Copy($script:DownloadFixture, $OutFile, $true)
+        }
+
+        $cases = @(
+            @{ kind = 'utf8';  name = 'out-utf8.txt' },
+            @{ kind = 'bin';   name = 'out-bin.dat' },
+            @{ kind = 'empty'; name = 'out-empty.dat' }
+        )
+        foreach ($c in $cases) {
+            $f = $fixtures[$c.kind]
+            $script:DownloadFixture = $f.path
+            $target = Join-Path $dir $c.name
+            $r = Invoke-RelayDownload @{ url = 'https://example.invalid/f'; path = $target; sha256 = $f.sha256; size = $f.size }
+            $got = [IO.File]::ReadAllBytes($target)
+            $same = ($got.Length -eq $f.bytes.Length)
+            if ($same) { for ($i = 0; $i -lt $got.Length; $i++) { if ($got[$i] -ne $f.bytes[$i]) { $same = $false; break } } }
+            if ($r.status -eq 'ok' -and $same -and [int]$r.size -eq $f.size -and $r.sha256 -eq $f.sha256) {
+                Pass ('download: побайтово ' + $c.kind + ' (' + $f.size + ' байт)')
+            } else { Fail ('download ' + $c.kind + ': status=' + $r.status + ' same=' + $same + ' | ' + $r.output) }
+        }
+
+        # Повторная доставка: хеш совпал — сеть не трогается, файл не перезаписывается
+        $before = $script:DownloadCalls
+        $f = $fixtures['utf8']
+        $script:DownloadFixture = $f.path
+        $target = Join-Path $dir 'out-utf8.txt'
+        $r = Invoke-RelayDownload @{ url = 'https://example.invalid/f'; path = $target; sha256 = $f.sha256; size = $f.size }
+        if ($r.status -eq 'ok' -and $r.unchanged -and $script:DownloadCalls -eq $before) {
+            Pass 'download: повторная доставка идемпотентна'
+        } else { Fail ('download: повтор вызвал загрузку или перезаписал файл (' + $r.status + ')') }
+
+        # Чужой файл: без overwrite не трогаем
+        $foreign = Join-Path $dir 'foreign.txt'
+        [IO.File]::WriteAllText($foreign, 'foreign-content', (New-Object Text.UTF8Encoding($false)))
+        $r = Invoke-RelayDownload @{ url = 'https://example.invalid/f'; path = $foreign; sha256 = $f.sha256; size = $f.size }
+        if ($r.status -eq 'error' -and ([IO.File]::ReadAllText($foreign) -eq 'foreign-content')) {
+            Pass 'download: чужой файл не перезаписан без overwrite'
+        } else { Fail ('download: перезаписал чужой файл (' + $r.status + ')') }
+
+        # overwrite=true с верным хешем — искажений нет
+        $r = Invoke-RelayDownload @{ url = 'https://example.invalid/f'; path = $foreign; sha256 = $f.sha256; size = $f.size; overwrite = $true }
+        if ($r.status -eq 'ok' -and ([IO.File]::ReadAllBytes($foreign).Length -eq $f.size)) {
+            Pass 'download: overwrite=true заменяет файл по проверенному хешу'
+        } else { Fail ('download overwrite: ' + $r.status + ' | ' + $r.output) }
+
+        # Несовпадение хеша: цель не создаётся, временный файл убирается
+        $badTarget = Join-Path $dir 'bad-hash.dat'
+        $r = Invoke-RelayDownload @{ url = 'https://example.invalid/f'; path = $badTarget; sha256 = ('0' * 64); size = $f.size }
+        $parts = @(Get-ChildItem $dir -Filter '*.part' -ErrorAction SilentlyContinue)
+        if ($r.status -eq 'error' -and -not (Test-Path $badTarget) -and $parts.Count -eq 0 -and $r.output -match 'sha256') {
+            Pass 'download: отказ при несовпадении sha256, мусора нет'
+        } else { Fail ('download bad hash: ' + $r.status + ' | parts=' + $parts.Count + ' | ' + $r.output) }
+
+        # Сбой сети: чужой .part не трогаем, свой убираем
+        $keepPart = Join-Path $dir '.someone-else.part'
+        [IO.File]::WriteAllText($keepPart, 'other', (New-Object Text.UTF8Encoding($false)))
+        $script:DownloadFail = $true
+        $failTarget = Join-Path $dir 'failed.dat'
+        $r = Invoke-RelayDownload @{ url = 'https://example.invalid/f'; path = $failTarget; sha256 = $f.sha256 }
+        $parts = @(Get-ChildItem $dir -Filter '*.part' -ErrorAction SilentlyContinue)
+        if ($r.status -eq 'error' -and -not (Test-Path $failTarget) -and $parts.Count -eq 1 -and $parts[0].Name -eq '.someone-else.part') {
+            Pass 'download: сеть упала — свой .part убран, чужой цел'
+        } else { Fail ('download fail cleanup: ' + $r.status + ' | parts=' + (@($parts.Name) -join ',')) }
+        $script:DownloadFail = $false
+
+        $r1 = Invoke-RelayDownload @{ url = 'http://example.invalid/f'; path = (Join-Path $dir 'x.dat'); sha256 = $f.sha256 }
+        $r2 = Invoke-RelayDownload @{ url = 'https://example.invalid/f'; path = (Join-Path $dir 'x.dat'); sha256 = 'zz' }
+        if ($r1.status -eq 'error' -and $r2.status -eq 'error') { Pass 'download: отклоняет http и битый sha256' }
+        else { Fail 'download: принял http или битый sha256' }
+    } catch { Fail ('download tests: ' + $_.Exception.Message) }
+    finally {
+        Remove-Item Function:Invoke-WebRequest -Force -ErrorAction SilentlyContinue
+        try { Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+    }
 }
 
 function Check-Steps {
@@ -599,6 +836,8 @@ function Check-Update {
                   ' stale=' + $goneStale + ' docs=' + $goneDocs + ' new=' + $newDoc + ' old=' + $gonePlugin + ' plug=' + $newPlugin +
                   ' err=' + $done.error)
         }
+        if (-not (Test-RelayManagedPath 'start-work.bat')) { Pass 'обновление не удаляет батники профилей' }
+        else { Fail 'start-work.bat попал под чистку обновления' }
 
         $broken = Sync-RelayCopy -Source (Join-Path $sandbox 'nowhere') -Target $into
         if (-not $broken.ok -and $broken.error) { Pass 'битый архив не применяется' }
@@ -788,6 +1027,12 @@ function Check-Cli {
         if ($r.code -eq 0) { Pass ($mode + ' -> 0') }
         else { Fail ('{0} -> {1} | {2}' -f $mode, $r.code, ((@($r.lines) | Select-Object -Last 6) -join ' | ')) }
     }
+    $r = Invoke-BridgeCli @('status', '-All')
+    if ($r.code -eq 0 -and $r.text -match 'профиль:') { Pass 'status -All -> 0' }
+    else { Fail ('status -All -> {0} | {1}' -f $r.code, ((@($r.lines) | Select-Object -Last 6) -join ' | ')) }
+    $r = Invoke-BridgeCli @('profile-add', '-Profile', 'bad name')
+    if ($r.code -ne 0) { Pass 'profile-add: неверное имя отклонено' }
+    else { Fail 'profile-add принял неверное имя' }
 }
 
 function Check-Shot {
@@ -818,6 +1063,9 @@ $script:ConfigFile = Join-Path $script:HomeDir 'config.json'
 $script:TokenFile = Join-Path $script:HomeDir 'channel.token'
 $script:SessionFile = Join-Path $script:HomeDir 'session.json'
 $script:MigratedFile = Join-Path $script:HomeDir 'migrated.flag'
+$script:ProfileName = 'default'
+$script:ProfilesRoot = Join-Path (Join-Path $env:USERPROFILE 'relay') 'profiles'
+$script:MutexName = 'relay-agent'
 $script:MaxOutput = 12000
 $script:Quiet = $true
 $script:HostId = $env:COMPUTERNAME
@@ -855,11 +1103,15 @@ try {
             catch { Fail ('не загрузилась функция {0}: {1}' -f $def.Name, $_.Exception.Message) }
         }
         . (Join-Path $RepoRoot 'bridge/update.ps1')
+        . (Join-Path $RepoRoot 'bridge/profiles.ps1')
         . (Join-Path $RepoRoot 'bridge/hosts.ps1')
         . (Join-Path $RepoRoot 'bridge/child.ps1')
         . (Join-Path $RepoRoot 'bridge/jobs.ps1')
         . (Join-Path $RepoRoot 'bridge/transport.ps1')
+        . (Join-Path $RepoRoot 'bridge/transfer.ps1')
         Check-Computers
+        Check-Profiles
+        Check-Transfer
         Check-CoreFunctions
         Check-Update
         Check-Schema
