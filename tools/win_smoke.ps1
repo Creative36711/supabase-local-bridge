@@ -499,6 +499,7 @@ function Check-Transfer {
         # Повторная доставка: хеш совпал — сеть не трогается, файл не перезаписывается
         $before = $script:DownloadCalls
         $f = $fixtures['utf8']
+        $script:DownloadFixture = $f.path
         $target = Join-Path $dir 'out-utf8.txt'
         $r = Invoke-RelayDownload @{ url = 'https://example.invalid/f'; path = $target; sha256 = $f.sha256; size = $f.size }
         if ($r.status -eq 'ok' -and $r.unchanged -and $script:DownloadCalls -eq $before) {
