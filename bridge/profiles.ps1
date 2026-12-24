@@ -84,6 +84,7 @@ function Get-RelayProfileList {
 
 function Show-AllRelayProfiles {
     <# status.bat -All: один отчёт по каждому профилю, без смешивания состояний. #>
+    $All = $false   # Mode-Status иначе снова вызвал бы этот режим (рекурсия)
     $saved = @{ name = $script:ProfileName; home = $script:HomeDir }
     try {
         foreach ($entry in (Get-RelayProfileList)) {
