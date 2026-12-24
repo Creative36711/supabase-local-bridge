@@ -48,18 +48,18 @@ function Initialize-RelayProfile {
     $profile = Normalize-RelayProfileName $Name
     $root = Join-Path $env:USERPROFILE 'relay'
     $script:ProfilesRoot = Join-Path $root 'profiles'
-    $home = $null
+    $directory = $null
     if ($profile -eq 'default') {
         # Старая установка остаётся на месте: токен и одобренный ПК не теряются.
         foreach ($marker in @('config.json', 'channel.token', 'host.id')) {
-            if ([IO.File]::Exists((Join-Path $root $marker))) { $home = $root; break }
+            if ([IO.File]::Exists((Join-Path $root $marker))) { $directory = $root; break }
         }
-        if (-not $home) { $home = Join-Path $script:ProfilesRoot 'default' }
+        if (-not $directory) { $directory = Join-Path $script:ProfilesRoot 'default' }
     } else {
-        $home = Join-Path $script:ProfilesRoot $profile
+        $directory = Join-Path $script:ProfilesRoot $profile
     }
-    Set-RelayProfilePaths -Name $profile -Directory $home
-    return $home
+    Set-RelayProfilePaths -Name $profile -Directory $directory
+    return $directory
 }
 
 function Get-RelayProfileList {
