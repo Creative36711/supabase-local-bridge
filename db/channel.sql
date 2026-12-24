@@ -607,13 +607,12 @@ begin
         select * into row from relay_tasks where id = p_task;
         if not found then return; end if;
         if row.status not in ('queued', 'claimed') then
-            return query select row;
+            return query select * from relay_tasks where id = p_task;
             return;
         end if;
         perform pg_sleep(1);
     end loop;
-    select * into row from relay_tasks where id = p_task;
-    return query select row;
+    return query select * from relay_tasks where id = p_task;
 end;
 $$;
 revoke all on function relay_wait(uuid, int) from public, anon, authenticated;

@@ -153,6 +153,9 @@ function Check-Computers {
         else { Fail 'неполная инвентаризация' }
         if ($inventory.schema_need -ge 1 -and $null -ne $inventory.schema_db) { Pass ('инвентаризация: схема БД ' + $inventory.schema_db + ' из ' + $inventory.schema_need) }
         else { Fail 'в meta ПК нет schema_need/schema_db' }
+        $script:Token = ''
+        if (Test-Path $script:TokenFile) { Remove-Item $script:TokenFile -Force }
+        if (Test-Path (Join-Path $script:HomeDir 'host.id')) { Remove-Item (Join-Path $script:HomeDir 'host.id') -Force }
         $script:ProfileName = 'work'
         Initialize-ComputerIdentity
         if ($script:HostId -match '-work-[0-9a-f]{32}$' -and $script:HostId.Length -le 64) {

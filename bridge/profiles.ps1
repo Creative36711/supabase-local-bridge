@@ -25,15 +25,15 @@ function Normalize-RelayProfileName {
 }
 
 function Set-RelayProfilePaths {
-    param([string]$Name, [string]$Home)
+    param([string]$Name, [string]$Directory)
     $script:ProfileName = $Name
-    $script:HomeDir = $Home
-    $script:LogDir = Join-Path $Home 'logs'
+    $script:HomeDir = $Directory
+    $script:LogDir = Join-Path $Directory 'logs'
     $script:LogFile = Join-Path $script:LogDir 'bridge.log'
-    $script:ConfigFile = Join-Path $Home 'config.json'
-    $script:TokenFile = Join-Path $Home 'channel.token'
-    $script:SessionFile = Join-Path $Home 'session.json'
-    $script:MigratedFile = Join-Path $Home 'migrated.flag'
+    $script:ConfigFile = Join-Path $Directory 'config.json'
+    $script:TokenFile = Join-Path $Directory 'channel.token'
+    $script:SessionFile = Join-Path $Directory 'session.json'
+    $script:MigratedFile = Join-Path $Directory 'migrated.flag'
     if ($Name -eq 'default') { $script:MutexName = 'relay-agent' }
     else { $script:MutexName = 'relay-agent-' + $Name }
     $script:Channel = $null
@@ -58,7 +58,7 @@ function Initialize-RelayProfile {
     } else {
         $home = Join-Path $script:ProfilesRoot $profile
     }
-    Set-RelayProfilePaths -Name $profile -Home $home
+    Set-RelayProfilePaths -Name $profile -Directory $home
     return $home
 }
 
@@ -87,12 +87,12 @@ function Show-AllRelayProfiles {
     $saved = @{ name = $script:ProfileName; home = $script:HomeDir }
     try {
         foreach ($entry in (Get-RelayProfileList)) {
-            Set-RelayProfilePaths -Name $entry.name -Home $entry.dir
+            Set-RelayProfilePaths -Name $entry.name -Directory $entry.dir
             Head ('профиль: ' + $entry.name)
             $null = Mode-Status
         }
     } finally {
-        Set-RelayProfilePaths -Name $saved.name -Home $saved.home
+        Set-RelayProfilePaths -Name $saved.name -Directory $saved.home
     }
     return 0
 }
@@ -102,12 +102,12 @@ function Send-AllRelayBye {
     $saved = @{ name = $script:ProfileName; home = $script:HomeDir }
     try {
         foreach ($entry in (Get-RelayProfileList)) {
-            Set-RelayProfilePaths -Name $entry.name -Home $entry.dir
+            Set-RelayProfilePaths -Name $entry.name -Directory $entry.dir
             try { Send-Bye } catch { }
             Set-Session -Open $false
         }
     } finally {
-        Set-RelayProfilePaths -Name $saved.name -Home $saved.home
+        Set-RelayProfilePaths -Name $saved.name -Directory $saved.home
     }
 }
 
