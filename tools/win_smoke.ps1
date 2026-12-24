@@ -447,20 +447,21 @@ function Check-Transfer {
     try {
         if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        $fixtures = @{}
-        $utf8 = Join-Path $dir 'fixture-utf8.txt'
-        [IO.File]::WriteAllBytes($utf8, ([Text.Encoding]::UTF8.GetPreamble() + [Text.Encoding]::UTF8.GetBytes("привет`r`nмир")))
-        $bin = Join-Path $dir 'fixture-bin.dat'
+        $paths = @{}
+        $paths['utf8'] = Join-Path $dir 'fixture-utf8.txt'
+        [IO.File]::WriteAllBytes($paths['utf8'], ([Text.Encoding]::UTF8.GetPreamble() + [Text.Encoding]::UTF8.GetBytes("привет`r`nмир")))
+        $paths['bin'] = Join-Path $dir 'fixture-bin.dat'
         $all = New-Object byte[] 256
         for ($i = 0; $i -lt 256; $i++) { $all[$i] = [byte]$i }
-        [IO.File]::WriteAllBytes($bin, $all)
-        $empty = Join-Path $dir 'fixture-empty.dat'
-        [IO.File]::WriteAllBytes($empty, (New-Object byte[] 0))
+        [IO.File]::WriteAllBytes($paths['bin'], $all)
+        $paths['empty'] = Join-Path $dir 'fixture-empty.dat'
+        [IO.File]::WriteAllBytes($paths['empty'], (New-Object byte[] 0))
+        $fixtures = @{}
         foreach ($kind in @('utf8', 'bin', 'empty')) {
-            $f = $fixtures[$kind]
+            $f = $paths[$kind]
             $fixtures[$kind] = @{
                 path = $f
-                size = (New-Object IO.FileInfo($f)).Length
+                size = (Get-Item -LiteralPath $f).Length
                 sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLowerInvariant()
                 bytes = [IO.File]::ReadAllBytes($f)
             }
@@ -468,7 +469,7 @@ function Check-Transfer {
 
         # Подменяем только сетевой вызов: байты берём из локальных фикстур.
         $script:DownloadCalls = 0
-        $script:DownloadFixture = $utf8
+        $script:DownloadFixture = $paths['utf8']
         $script:DownloadFail = $false
         function Invoke-WebRequest {
             param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing, [int]$TimeoutSec = 0)
