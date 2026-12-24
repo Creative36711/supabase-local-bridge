@@ -441,6 +441,114 @@ function Check-Profiles {
     }
 }
 
+function Check-Transfer {
+    Section 'download: целостность, идемпотентность и очистка'
+    $dir = Join-Path $script:TmpRoot 'transfer'
+    try {
+        if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $fixtures = @{}
+        $utf8 = Join-Path $dir 'fixture-utf8.txt'
+        [IO.File]::WriteAllBytes($utf8, ([Text.Encoding]::UTF8.GetPreamble() + [Text.Encoding]::UTF8.GetBytes("привет`r`nмир")))
+        $bin = Join-Path $dir 'fixture-bin.dat'
+        $all = New-Object byte[] 256
+        for ($i = 0; $i -lt 256; $i++) { $all[$i] = [byte]$i }
+        [IO.File]::WriteAllBytes($bin, $all)
+        $empty = Join-Path $dir 'fixture-empty.dat'
+        [IO.File]::WriteAllBytes($empty, (New-Object byte[] 0))
+        foreach ($kind in @('utf8', 'bin', 'empty')) {
+            $f = $fixtures[$kind]
+            $fixtures[$kind] = @{
+                path = $f
+                size = (New-Object IO.FileInfo($f)).Length
+                sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLowerInvariant()
+                bytes = [IO.File]::ReadAllBytes($f)
+            }
+        }
+
+        # Подменяем только сетевой вызов: байты берём из локальных фикстур.
+        $script:DownloadCalls = 0
+        $script:DownloadFixture = $utf8
+        $script:DownloadFail = $false
+        function Invoke-WebRequest {
+            param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing, [int]$TimeoutSec = 0)
+            $script:DownloadCalls++
+            if ($script:DownloadFail) { throw 'simulated network error' }
+            [IO.File]::Copy($script:DownloadFixture, $OutFile, $true)
+        }
+
+        $cases = @(
+            @{ kind = 'utf8';  name = 'out-utf8.txt' },
+            @{ kind = 'bin';   name = 'out-bin.dat' },
+            @{ kind = 'empty'; name = 'out-empty.dat' }
+        )
+        foreach ($c in $cases) {
+            $f = $fixtures[$c.kind]
+            $script:DownloadFixture = $f.path
+            $target = Join-Path $dir $c.name
+            $r = Invoke-RelayDownload @{ url = 'https://example.invalid/f'; path = $target; sha256 = $f.sha256; size = $f.size }
+            $got = [IO.File]::ReadAllBytes($target)
+            $same = ($got.Length -eq $f.bytes.Length)
+            if ($same) { for ($i = 0; $i -lt $got.Length; $i++) { if ($got[$i] -ne $f.bytes[$i]) { $same = $false; break } } }
+            if ($r.status -eq 'ok' -and $same -and [int]$r.size -eq $f.size -and $r.sha256 -eq $f.sha256) {
+                Pass ('download: побайтово ' + $c.kind + ' (' + $f.size + ' байт)')
+            } else { Fail ('download ' + $c.kind + ': status=' + $r.status + ' same=' + $same + ' | ' + $r.output) }
+        }
+
+        # Повторная доставка: хеш совпал — сеть не трогается, файл не перезаписывается
+        $before = $script:DownloadCalls
+        $f = $fixtures['utf8']
+        $target = Join-Path $dir 'out-utf8.txt'
+        $r = Invoke-RelayDownload @{ url = 'https://example.invalid/f'; path = $target; sha256 = $f.sha256; size = $f.size }
+        if ($r.status -eq 'ok' -and $r.unchanged -and $script:DownloadCalls -eq $before) {
+            Pass 'download: повторная доставка идемпотентна'
+        } else { Fail ('download: повтор вызвал загрузку или перезаписал файл (' + $r.status + ')') }
+
+        # Чужой файл: без overwrite не трогаем
+        $foreign = Join-Path $dir 'foreign.txt'
+        [IO.File]::WriteAllText($foreign, 'foreign-content', (New-Object Text.UTF8Encoding($false)))
+        $r = Invoke-RelayDownload @{ url = 'https://example.invalid/f'; path = $foreign; sha256 = $f.sha256; size = $f.size }
+        if ($r.status -eq 'error' -and ([IO.File]::ReadAllText($foreign) -eq 'foreign-content')) {
+            Pass 'download: чужой файл не перезаписан без overwrite'
+        } else { Fail ('download: перезаписал чужой файл (' + $r.status + ')') }
+
+        # overwrite=true с верным хешем — искажений нет
+        $r = Invoke-RelayDownload @{ url = 'https://example.invalid/f'; path = $foreign; sha256 = $f.sha256; size = $f.size; overwrite = $true }
+        if ($r.status -eq 'ok' -and ([IO.File]::ReadAllBytes($foreign).Length -eq $f.size)) {
+            Pass 'download: overwrite=true заменяет файл по проверенному хешу'
+        } else { Fail ('download overwrite: ' + $r.status + ' | ' + $r.output) }
+
+        # Несовпадение хеша: цель не создаётся, временный файл убирается
+        $badTarget = Join-Path $dir 'bad-hash.dat'
+        $r = Invoke-RelayDownload @{ url = 'https://example.invalid/f'; path = $badTarget; sha256 = ('0' * 64); size = $f.size }
+        $parts = @(Get-ChildItem $dir -Filter '*.part' -ErrorAction SilentlyContinue)
+        if ($r.status -eq 'error' -and -not (Test-Path $badTarget) -and $parts.Count -eq 0 -and $r.output -match 'sha256') {
+            Pass 'download: отказ при несовпадении sha256, мусора нет'
+        } else { Fail ('download bad hash: ' + $r.status + ' | parts=' + $parts.Count + ' | ' + $r.output) }
+
+        # Сбой сети: чужой .part не трогаем, свой убираем
+        $keepPart = Join-Path $dir '.someone-else.part'
+        [IO.File]::WriteAllText($keepPart, 'other', (New-Object Text.UTF8Encoding($false)))
+        $script:DownloadFail = $true
+        $failTarget = Join-Path $dir 'failed.dat'
+        $r = Invoke-RelayDownload @{ url = 'https://example.invalid/f'; path = $failTarget; sha256 = $f.sha256 }
+        $parts = @(Get-ChildItem $dir -Filter '*.part' -ErrorAction SilentlyContinue)
+        if ($r.status -eq 'error' -and -not (Test-Path $failTarget) -and $parts.Count -eq 1 -and $parts[0].Name -eq '.someone-else.part') {
+            Pass 'download: сеть упала — свой .part убран, чужой цел'
+        } else { Fail ('download fail cleanup: ' + $r.status + ' | parts=' + (@($parts.Name) -join ',')) }
+        $script:DownloadFail = $false
+
+        $r1 = Invoke-RelayDownload @{ url = 'http://example.invalid/f'; path = (Join-Path $dir 'x.dat'); sha256 = $f.sha256 }
+        $r2 = Invoke-RelayDownload @{ url = 'https://example.invalid/f'; path = (Join-Path $dir 'x.dat'); sha256 = 'zz' }
+        if ($r1.status -eq 'error' -and $r2.status -eq 'error') { Pass 'download: отклоняет http и битый sha256' }
+        else { Fail 'download: принял http или битый sha256' }
+    } catch { Fail ('download tests: ' + $_.Exception.Message) }
+    finally {
+        Remove-Item Function:Invoke-WebRequest -Force -ErrorAction SilentlyContinue
+        try { Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+    }
+}
+
 function Check-Steps {
     Section 'шаги: сквозной прогон через CLI'
     try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
@@ -998,8 +1106,10 @@ try {
         . (Join-Path $RepoRoot 'bridge/child.ps1')
         . (Join-Path $RepoRoot 'bridge/jobs.ps1')
         . (Join-Path $RepoRoot 'bridge/transport.ps1')
+        . (Join-Path $RepoRoot 'bridge/transfer.ps1')
         Check-Computers
         Check-Profiles
+        Check-Transfer
         Check-CoreFunctions
         Check-Update
         Check-Schema

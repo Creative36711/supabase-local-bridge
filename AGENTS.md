@@ -121,6 +121,27 @@ publishable key каждого профиля лежат в его собств�
 `{"action":"update"}` (в ответе `version_before`/`version_after`, `removed`,
 `needs_restart`, `schema`).
 
+## Файлы из workspace на ПК
+
+Коннектор Supabase передаёт только текст SQL: байты файла из workspace нельзя
+положить в `relay_blobs` и нельзя набирать длинный base64 руками. Рабочий путь
+(проверен побайтово на UTF-8, бинарном и пустом файле):
+
+1. `google_drive.upload_file` с `file_path` — Arena сама загружает файл из
+   workspace; из ответа берём `id`, `size`, `md5_checksum`.
+2. `google_drive.make_public` (`role: reader`) для этого `id`.
+3. `download` шаг с `url: https://drive.google.com/uc?export=download&id=<id>`,
+   `path`, `sha256` и `size` из workspace. Хеш считается локально по байтам
+   файла (`hashlib.sha256`), а не из текста.
+4. После подтверждения результата — `google_drive.delete_file` для временного
+   файла, чтобы не оставлять публичную ссылку.
+
+`download` скачивает во временный `.part` рядом с целью, сверяет размер и
+SHA-256, и только потом переносит файл. При несовпадении или обрыве сеть цель
+не портится и временный файл удаляется; повторная доставка того же файла
+ничего не перезаписывает, чужой файл не трогается без `overwrite: true`.
+Шаг `file` с `content` по-прежнему годится только для короткого текста.
+
 ## Файлы и крупное
 
 - до 6 МБ с ПК — `pull`; больше — `drive-put.ps1` и Drive; гнать крупное через

@@ -89,6 +89,7 @@ $script:SchemaState  = $null
 . (Join-Path $PSScriptRoot 'child.ps1')
 . (Join-Path $PSScriptRoot 'jobs.ps1')
 . (Join-Path $PSScriptRoot 'transport.ps1')
+. (Join-Path $PSScriptRoot 'transfer.ps1')
 
 # ---------------------------------------------------------------- console ----
 function Say {
@@ -642,19 +643,7 @@ function Invoke-ExecStep {
 
 function Invoke-DownloadStep {
     param($Step)
-    $url = [string]$Step.url
-    $target = [string]$Step.path
-    if (-not $url -or -not $target) { return (Reply 'error' 'download: нужны url и path') }
-    $dir = Split-Path $target -Parent
-    if ($dir -and -not [IO.Directory]::Exists($dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    try {
-        Invoke-WebRequest -Uri $url -OutFile $target -UseBasicParsing
-    } catch {
-        return (Reply 'error' ('download: ' + $_.Exception.Message))
-    }
-    $size = 0
-    try { $size = (New-Object IO.FileInfo($target)).Length } catch { }
-    return (Reply 'ok' ('скачано: ' + $target + ' (' + $size + ' байт)'))
+    return (Invoke-RelayDownload -Step $Step)
 }
 
 function Resolve-TargetPath {
