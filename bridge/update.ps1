@@ -244,11 +244,15 @@ function Sync-RelayCopy {
 }
 
 function Test-RelayLocalEdits {
-    <# Есть ли у рабочей копии свои правки. Люди получают код архивом и .git не
-       имеют, но разработчик репозитория — имеет, и затирать его работу нельзя.
-       Смотрим только неиндексированные изменения: обновление индексирует то, что
-       записало само (HEAD копии не двигается), иначе после первого же обновления
-       копия навсегда выглядела бы грязной и обновляться больше не стала бы. #>
+    <# Есть ли у рабочей копии правки в файлах, которые заменяет обновление.
+       Люди получают код архивом и .git не имеют, но разработчик репозитория —
+       имеет, и затирать его работу нельзя. При этом пользовательская папка
+       может быть git-копией с чужими файлами (work, local, tests	mp,
+       start-<profile>.bat): Sync-RelayCopy их не трогает, и блокировать
+       обновление они не должны. Поэтому из вывода git оставляем только
+       управляемые пути. Смотрим неиндексированные изменения: обновление
+       индексирует то, что записало само (HEAD копии не двигается), иначе
+       после первого же обновления копия навсегда выглядела бы грязной. #>
     param([string]$Root = '')
     if (-not $Root) { $Root = $script:RepoDir }
     if (-not $Root -or -not [IO.Directory]::Exists((Join-Path $Root '.git'))) {
@@ -263,7 +267,9 @@ function Test-RelayLocalEdits {
         $changed = & cmd.exe /c ('git -C "' + $Root + '" diff --name-only 2>&1')
         $others = & cmd.exe /c ('git -C "' + $Root + '" ls-files --others --exclude-standard 2>&1')
     } finally { $ErrorActionPreference = $saved }
-    $out = @($changed) + @($others) | Where-Object { $_ -and ([string]$_).Trim() }
+    $out = @($changed) + @($others) | Where-Object {
+        $_ -and ([string]$_).Trim() -and (Test-RelayManagedPath ([string]$_))
+    }
     $text = (($out | Out-String)).Trim()
     if ($text) { return @{ dirty = $true; note = $text } }
     return @{ dirty = $false; note = '' }
@@ -473,7 +479,7 @@ function Show-RelayUpdate {
     $report = Update-RelayCode -Force:$Force
     if ($report.skipped) {
         Warn ('обновление пропущено: ' + $report.skipped)
-        Dim 'если правки не нужны: git checkout -- . и повторить, либо bridge.ps1 update -Force'
+        Dim 'если правки не нужны: git checkout -- . и повторить, либо update.bat force'
         return 0
     }
     if ($report.error) {

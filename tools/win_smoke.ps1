@@ -852,6 +852,47 @@ function Check-Update {
         else { Fail ('откат ядра: backup=' + $backup + ' ok=' + $restored.ok + ' err=' + $restored.error) }
     } catch { Fail ('откат ядра: ' + $_.Exception.Message) }
 
+    try {
+        $core = [IO.File]::ReadAllText((Join-Path $RepoRoot 'bridge\bridge.ps1'))
+        $upd = [IO.File]::ReadAllText((Join-Path $RepoRoot 'bridge\update.ps1'))
+        if ($core -match '\[switch\]\$Force' -and $core -match 'Show-RelayUpdate -Force:\$Force' -and
+            $upd -match 'update\.bat force') {
+            Pass 'update: -Force подключён к CLI и подсказка соответствует ему'
+        } else { Fail 'update: -Force не доходит до CLI или подсказка устарела' }
+    } catch { Fail ('update -Force: ' + $_.Exception.Message) }
+
+    # Предохранитель .git не должен блокировать main из-за чужих файлов в папке
+    $gitCmd = Get-Command git -ErrorAction SilentlyContinue
+    if ($gitCmd) {
+        $guardDir = Join-Path $script:TmpRoot ('dirty-' + [guid]::NewGuid().ToString('N'))
+        try {
+            New-Item -ItemType Directory -Path (Join-Path $guardDir 'bridge') -Force | Out-Null
+            $null = & git -C $guardDir -c 'init.defaultBranch=main' init 2>&1
+            Set-Content -Path (Join-Path $guardDir 'bridge\version.json') -Value '{}' -Encoding ASCII
+            Set-Content -Path (Join-Path $guardDir 'notes.txt') -Value 'x' -Encoding ASCII
+            $null = & git -C $guardDir add -A 2>&1
+            $null = & git -C $guardDir -c 'user.name=smoke' -c 'user.email=smoke@local' commit -m init 2>&1
+            $clean = Test-RelayLocalEdits -Root $guardDir
+            # Чужие файлы и батник профиля: обновление их не трогает
+            foreach ($rel in @('work\junk.txt', 'local\mine.ps1', 'start-work.bat', 'tests\tmp\a.json')) {
+                $path = Join-Path $guardDir $rel
+                New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
+                Set-Content -Path $path -Value 'x' -Encoding ASCII
+            }
+            $junk = Test-RelayLocalEdits -Root $guardDir
+            # Правка в управляемом файле кода: предохранитель обязан сработать
+            Set-Content -Path (Join-Path $guardDir 'bridge\version.json') -Value '{"version":"mine"}' -Encoding ASCII
+            $dirty = Test-RelayLocalEdits -Root $guardDir
+            if (-not $clean.dirty -and -not $junk.dirty -and $dirty.dirty) {
+                Pass 'предохранитель .git: чужие файлы не блокируют, правка кода блокирует'
+            } else {
+                Fail ('предохранитель .git: clean=' + $clean.dirty + ' junk=' + $junk.dirty + ' dirty=' + $dirty.dirty +
+                      ' note=' + $dirty.note)
+            }
+        } catch { Fail ('предохранитель .git: ' + $_.Exception.Message) }
+        finally { try { Remove-Item $guardDir -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
+    } else { Pass 'git не найден: проверка предохранителя .git пропущена' }
+
     $startBat = Join-Path $RepoRoot 'start.bat'
     if (Test-Path $startBat) {
         $bat = [IO.File]::ReadAllText($startBat)
