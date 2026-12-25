@@ -50,12 +50,53 @@ function ConvertTo-RelaySafeJson {
     return $safe
 }
 
+function Limit-RelayOutput {
+    <# Обрезает текст строго под предел $Limit, включая пометку об обрезке.
+       Пометка внутри предела обязательна: relay_step в БД режет вывод
+       left(...,20000), и пометка снаружи предела была бы срезана молча,
+       оставив обрезанный текст без следа обрезки. Граница обрезки не
+       разрезает суррогатную пару: висячий высокий суррогат в конце
+       оставленного префикса отбрасывается, иначе пара превратилась бы в
+       одиночный суррогат, который санитайзер потом заменил бы на '?'.
+       -WasTruncated: текст уже обрезан раньше (хвост лога), хотя его длина
+       в пределе, — пометку всё равно поставить внутри предела. #>
+    param([AllowNull()][string]$Text, [int]$Limit, [switch]$WasTruncated)
+    if ($null -eq $Text -or $Text.Length -eq 0) { return [string]$Text }
+    $marker = "`n...[обрезано]"
+    if ($Limit -le 0) { $Limit = 20000 }
+    if ($Text.Length -le $Limit -and -not $WasTruncated) { return $Text }
+    if ($Limit -le $marker.Length) { return $marker.Substring(0, $Limit) }
+    $keep = [Math]::Min($Text.Length, $Limit - $marker.Length)
+    if ($keep -gt 0 -and $keep -lt $Text.Length) {
+        $lastKept = [int][char]$Text[$keep - 1]
+        if ($lastKept -ge 0xD800 -and $lastKept -le 0xDBFF) { $keep-- }
+    }
+    return $Text.Substring(0, $keep) + $marker
+}
+
+function Get-RelayStepOutputLimit {
+    <# Предел журнала relay_steps. Синхронен с relay_step в db/channel.sql и
+       db/multi-pc.sql: left(coalesce(p_output, ''), 20000). Менять только вместе
+       с БД — иначе мост будет писать больше, чем БД готова хранить. #>
+    if ($script:MaxStepOutput) { return [int]$script:MaxStepOutput }
+    return 20000
+}
+
+function Get-RelayResultOutputLimit {
+    <# Прежний предел компактного result.output и локального steps[].output.
+       Вызывающая сторона не должна неожиданно получить больше, чем раньше. #>
+    if ($script:MaxOutput) { return [int]$script:MaxOutput }
+    return 6000
+}
+
 function ConvertTo-CompactTaskResult {
     <# Полный результат нужен локальным проверкам, но в relay_tasks.result он
-       дублировал relay_steps: каждый шаг хранил output до MaxOutput символов.
-       В канал уходит сводка: статус, машина, времена, короткий список шагов,
-       id заданий и вывод последнего/ошибочного шага. Остальные шаги читаются
-       из relay_steps по task_id. #>
+       дублировал relay_steps. В канал уходит сводка: статус, машина, времена,
+       короткий список шагов, id заданий и вывод последнего/ошибочного шага
+       (прежний предел result.output — 6000, с пометкой об обрезке внутри
+       предела). Остальные шаги читаются из relay_steps по task_id, где вывод
+       шага хранится до предела журнала (20000). Это обрезанный вывод, а не
+       полный: обрезка всегда помечена ...[обрезано]. #>
     param($Result)
     if ($null -eq $Result) { return $null }
     $steps = @()
@@ -80,14 +121,16 @@ function ConvertTo-CompactTaskResult {
     }
     if ($Result.jobs) { $compact.jobs = $Result.jobs }
     if ($output) {
-        if ($output.Length -gt 6000) { $output = $output.Substring(0, 6000) + "`n...[обрезано]" }
-        $compact.output = $output
+        $compact.output = Limit-RelayOutput $output (Get-RelayResultOutputLimit)
     }
     return $compact
 }
 
 function Send-StepLog {
     param([string]$TaskId, [string]$Action, [string]$Status, [string]$Output, [int]$Ms, [string]$Title = '')
+    # Защитная обрезка на самой записи: ни один вызывающий код не должен
+    # прислать в журнал больше предела БД и остаться без пометки об обрезке.
+    $Output = Limit-RelayOutput $Output (Get-RelayStepOutputLimit)
     try {
         $stepTitle = $null
         if ($Title) { $stepTitle = $Title }

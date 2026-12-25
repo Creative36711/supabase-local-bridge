@@ -94,7 +94,7 @@ bridge\bridge.ps1 restore
 `bridge/version.json`:
 
 ```json
-{ "version": "0.6.0", "schema": 5, "released": "2026-12-24" }
+{ "version": "0.6.1", "schema": 5, "released": "2026-12-25" }
 ```
 
 - `version` — сравнивается с репозиторием (`1.2.3`, только три числа);

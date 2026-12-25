@@ -420,7 +420,7 @@ function Check-Profiles {
             Pass 'компактный result: сводка шагов + один вывод'
         } else { Fail ('компактный result: ' + (ConvertTo-Json -InputObject $compact -Depth 10 -Compress)) }
         $single = ConvertTo-CompactTaskResult @{ status = 'ok'; steps = @(@{ action = 'ps'; status = 'ok'; output = ('y' * 9000) }) }
-        if ($single.output.Length -le 6020 -and $single.output.EndsWith('[обрезано]')) {
+        if ($single.output.Length -le 6000 -and $single.output.EndsWith('[обрезано]')) {
             Pass 'компактный result: длинный вывод обрезается'
         } else { Fail 'компактный result не обрезает длинный вывод' }
     } catch { Fail ('профили: ' + $_.Exception.Message) }
@@ -439,6 +439,222 @@ function Check-Profiles {
         $script:LogFile = $saved.logfile
         $script:MigratedFile = $saved.migrated
     }
+}
+
+function Check-StepOutputLimits {
+    Section 'вывод шагов: relay_steps до 20000, result.output прежние 6000 (без сети)'
+    try {
+        $marker = '[обрезано]'
+        $short = Limit-RelayOutput ('a' * 5000) 20000
+        $midLog = Limit-RelayOutput ('b' * 9000) 20000
+        $midResult = Limit-RelayOutput ('b' * 9000) 6000
+        $longLog = Limit-RelayOutput ('c' * 25000) 20000
+        $longResult = Limit-RelayOutput ('c' * 25000) 6000
+        $exact = Limit-RelayOutput ('d' * 20000) 20000
+        $over = Limit-RelayOutput ('d' * 20001) 20000
+        if ($short.Length -eq 5000 -and $short.IndexOf($marker) -lt 0 -and
+            $midLog.Length -eq 9000 -and $midLog.IndexOf($marker) -lt 0 -and
+            $midResult.Length -eq 6000 -and $midResult.EndsWith($marker) -and $midResult.StartsWith('b' * 100) -and
+            $longLog.Length -eq 20000 -and $longLog.EndsWith($marker) -and
+            $longResult.Length -eq 6000 -and $longResult.EndsWith($marker) -and
+            $exact.Length -eq 20000 -and $exact.IndexOf($marker) -lt 0 -and
+            $over.Length -eq 20000 -and $over.EndsWith($marker)) {
+            Pass 'Limit-RelayOutput: <6000 без пометки, 6000-20000 в журнал целиком, >20000 с пометкой внутри предела'
+        } else {
+            Fail ('Limit-RelayOutput: short={0} midLog={1} midResult={2} longLog={3} longResult={4} exact={5} over={6}' -f $short.Length, $midLog.Length, $midResult.Length, $longLog.Length, $longResult.Length, $exact.Length, $over.Length)
+        }
+    } catch { Fail ('Limit-RelayOutput: ' + $_.Exception.Message) }
+
+    # Содержимое и граница >20000, а не только верхний предел: повторяющийся
+    # узор даёт проверяемый префикс на каждой позиции.
+    try {
+        $marker = '[обрезано]'
+        $pattern = '0123456789' * 3000
+        $patternLog = Limit-RelayOutput $pattern 20000
+        $patternResult = Limit-RelayOutput $pattern 6000
+        $patternMid = '0123456789' * 900
+        $overText = ('0123456789' * 2000) + 'x'
+        $overLog = Limit-RelayOutput $overText 20000
+        if ($patternLog.Length -eq 20000 -and $patternLog.Substring(0, 19986) -ceq $pattern.Substring(0, 19986) -and $patternLog.EndsWith($marker) -and
+            $patternResult.Length -eq 6000 -and $patternResult.Substring(0, 5986) -ceq $pattern.Substring(0, 5986) -and $patternResult.EndsWith($marker) -and
+            (Limit-RelayOutput $patternMid 20000) -ceq $patternMid -and
+            $overLog.Length -eq 20000 -and $overLog.Substring(0, 19986) -ceq $overText.Substring(0, 19986) -and $overLog.EndsWith($marker)) {
+            Pass 'Limit-RelayOutput >20000: содержимое префикса и граница 20000/20001'
+        } else {
+            Fail ('Limit-RelayOutput содержимое: patternLog={0} patternResult={1} overLog={2}' -f $patternLog.Length, $patternResult.Length, $overLog.Length)
+        }
+    } catch { Fail ('Limit-RelayOutput содержимое: ' + $_.Exception.Message) }
+
+    # Суррогатная пара ровно на границе обрезки: разрезать нельзя ни в одну сторону.
+    try {
+        $marker = '[обрезано]'
+        $emoji = [string][char]0xD83D + [string][char]0xDE00
+        $splitText = ('a' * 5985) + $emoji + ('b' * 100)
+        $splitLog = Limit-RelayOutput $splitText 6000
+        $pairText = ('a' * 5984) + $emoji + ('b' * 100)
+        $pairLog = Limit-RelayOutput $pairText 6000
+        if ($splitLog.Length -eq 5999 -and $splitLog.EndsWith($marker) -and $splitLog.Substring(0, 5985) -ceq ('a' * 5985) -and (ConvertTo-RelaySafeText $splitLog) -ceq $splitLog -and
+            $pairLog.Length -eq 6000 -and $pairLog.IndexOf($emoji) -ge 0 -and $pairLog.Substring(0, 5986) -ceq $pairText.Substring(0, 5986) -and (ConvertTo-RelaySafeText $pairLog) -ceq $pairLog) {
+            Pass 'Limit-RelayOutput: суррогатная пара на границе не разрезается'
+        } else {
+            Fail ('суррогатная граница: split={0} pair={1}' -f $splitLog.Length, $pairLog.Length)
+        }
+    } catch { Fail ('суррогатная граница: ' + $_.Exception.Message) }
+
+    # Тот же запрет на хвостовой обрезке лога: хвост не начинается с младшего суррогата.
+    try {
+        $emoji = [string][char]0xD83D + [string][char]0xDE00
+        $tailPath = Join-Path $script:HomeDir 'surrogate-tail.log'
+        [IO.File]::WriteAllText($tailPath, ('a' * 99) + $emoji + ('b' * 100), (New-Object Text.UTF8Encoding($false)))
+        $tailRead = Read-RelayJobLogText -LogPath $tailPath -CodePage 65001 -MaxChars 101
+        Remove-Item $tailPath -Force
+        if ($tailRead.text -ceq ('b' * 100) -and $tailRead.truncated) {
+            Pass 'Read-RelayJobLogText: хвост не начинается с разрезанной суррогатной пары'
+        } else {
+            Fail ('хвост лога: длина={0} truncated={1} начало="{2}"' -f $tailRead.text.Length, $tailRead.truncated, (Sub $tailRead.text 30))
+        }
+    } catch { Fail ('хвост лога: ' + $_.Exception.Message) }
+
+    # Сквозной путь без сети: настоящий python-шаг через Invoke-Task (для
+    # ps/python/exec дальше один общий Join-StepRun; прямой ps в процессе
+    # smoke невозможен — функции ядра грузятся из AST без $PSScriptRoot, а
+    # ps идёт в smoke через CLI-процесс). Send-StepLog перехвачен локальной
+    # подменой этой проверки (не течёт в остальные).
+    # Один и тот же вывод проверяем в трёх местах: журнал relay_steps,
+    # локальный steps[].output и компактный result.output вызывающей стороне.
+    function Send-StepLog {
+        param([string]$TaskId, [string]$Action, [string]$Status, [string]$Output, [int]$Ms, [string]$Title = '')
+        $script:CapturedStepLog = $Output
+        return $true
+    }
+    function Stop-TaskChildren { return @{ killed = 0; kept = 0 } }
+    $cases = @(
+        @{ name = 'короткий (<6000)'; code = "import sys; sys.stdout.write('short-output')"; kind = 'short' },
+        @{ name = 'средний (6000-20000)'; code = "import sys; sys.stdout.write('x' * 9000)"; kind = 'mid' },
+        @{ name = 'длинный (>20000)'; code = "import sys; sys.stdout.write('0123456789' * 2500)"; kind = 'long' }
+    )
+    foreach ($case in $cases) {
+        try {
+            $script:CapturedStepLog = $null
+            $task = @{ id = [guid]::NewGuid().ToString(); steps = @(@{ action = 'python'; code = $case.code }) }
+            $result = Invoke-Task -Task $task
+            $local = [string]$result.steps[0].output
+            $logged = [string]$script:CapturedStepLog
+            $compact = ConvertTo-CompactTaskResult $result
+            $compactOut = [string]$compact.output
+            $caseOk = $false
+            if ($case.kind -eq 'short') {
+                $caseOk = ($result.status -eq 'ok' -and $logged.Trim() -eq 'short-output' -and $local.Trim() -eq 'short-output' -and $compactOut.Trim() -eq 'short-output' -and $logged.IndexOf('обрезано') -lt 0)
+            } elseif ($case.kind -eq 'mid') {
+                $caseOk = ($result.status -eq 'ok' -and $logged.Trim() -ceq ('x' * 9000) -and $logged.IndexOf('обрезано') -lt 0 -and $local.Length -le 6000 -and $local.EndsWith('[обрезано]') -and $compactOut.Length -le 6000 -and $compactOut.EndsWith('[обрезано]'))
+            } else {
+                $caseOk = ($result.status -eq 'ok' -and $logged.Length -eq 20000 -and $logged.EndsWith('[обрезано]') -and $logged.Substring(0, 19986) -ceq (('0123456789' * 2500).Substring(5000, 19986)) -and $logged.IndexOf('полный вывод в') -lt 0 -and $local.Length -le 6000 -and $local.EndsWith('[обрезано]') -and $compactOut.Length -le 6000 -and $compactOut.EndsWith('[обрезано]'))
+            }
+            if ($caseOk) {
+                Pass ('вывод шага ' + $case.name + ': relay_steps=' + $logged.Length + ', локальный=' + $local.Length + ', result.output=' + $compactOut.Length)
+            } else {
+                Fail ('вывод шага ' + $case.name + ': status={0} relay_steps={1} локальный={2} result.output={3} журнал="{4}"' -f $result.status, $logged.Length, $local.Length, $compactOut.Length, (Sub $logged 200))
+            }
+        } catch { Fail ('вывод шага ' + $case.name + ': ' + $_.Exception.Message) }
+    }
+
+    # Суммарно >20000 при непереполненных по отдельности потоках: Limit-StepText
+    # обрежет объединённый текст, поэтому каталог задания обязан остаться —
+    # иначе пометка обещала бы полный лог в удалённом каталоге.
+    try {
+        $idsBefore = @(Get-RelayJobIds)
+        $combined = Invoke-PythonStep @{ code = "import sys; sys.stdout.write('a' * 12000); sys.stderr.write('b' * 12000)" }
+        $combinedIds = @()
+        foreach ($jobId in @(Get-RelayJobIds)) { if ($idsBefore -notcontains $jobId) { $combinedIds += $jobId } }
+        $combinedDir = ''
+        $combinedBytes = 0
+        if ($combinedIds.Count -eq 1) {
+            $combinedDir = [string](Get-RelayJobDir $combinedIds[0])
+            $stdoutPath = Join-Path $combinedDir 'stdout.log'
+            if ([IO.File]::Exists($stdoutPath)) { $combinedBytes = (Get-Item $stdoutPath).Length }
+        }
+        $combinedOut = [string]$combined.output
+        if ($combined.status -eq 'ok' -and $combinedOut.Length -eq 20000 -and $combinedOut.EndsWith('[обрезано]') -and $combinedOut.IndexOf('[stderr]') -ge 0 -and $combinedOut.IndexOf('полный вывод в') -lt 0 -and $combinedIds.Count -eq 1 -and (Test-Path $combinedDir) -and $combinedBytes -eq 12000) {
+            Pass 'суммарный вывод >20000: каталог задания сохранён, пометка путь не обещает'
+        } else {
+            Fail ('суммарный вывод: status={0} len={1} jobs={2} bytes={3} out="{4}"' -f $combined.status, $combinedOut.Length, $combinedIds.Count, $combinedBytes, (Sub $combinedOut 200))
+        }
+        foreach ($jobId in $combinedIds) { Remove-RelayJobDir $jobId }
+    } catch { Fail ('суммарный вывод: ' + $_.Exception.Message) }
+}
+
+function Check-StepLogProtection {
+    Section 'защитная обрезка Send-StepLog при записи в relay_steps (без сети)'
+    function Get-Token { return 'token-test' }
+    function Invoke-Rpc {
+        param($Fn, $Body)
+        $script:CapturedRpcFn = $Fn
+        $script:CapturedRpcBody = $Body
+        return $true
+    }
+    try {
+        $pattern = '0123456789' * 2500
+        $script:CapturedRpcBody = $null
+        $sent = Send-StepLog -TaskId 'task-1' -Action 'ps' -Status 'ok' -Output $pattern -Ms 1
+        $bodyOut = [string]$script:CapturedRpcBody.p_output
+        if ($sent -eq $true -and $script:CapturedRpcFn -eq 'relay_step' -and $bodyOut.Length -eq 20000 -and $bodyOut.Substring(0, 19986) -ceq $pattern.Substring(0, 19986) -and $bodyOut.EndsWith('[обрезано]')) {
+            Pass 'Send-StepLog: 25000 -> 20000 с содержимым префикса и пометкой'
+        } else { Fail ('Send-StepLog длинный: sent={0} len={1}' -f $sent, $bodyOut.Length) }
+    } catch { Fail ('Send-StepLog длинный: ' + $_.Exception.Message) }
+    try {
+        $emoji = [string][char]0xD83D + [string][char]0xDE00
+        $splitText = ('a' * 19985) + $emoji + ('b' * 100)
+        $script:CapturedRpcBody = $null
+        $null = Send-StepLog -TaskId 'task-1' -Action 'ps' -Status 'ok' -Output $splitText -Ms 1
+        $bodyOut = [string]$script:CapturedRpcBody.p_output
+        if ($bodyOut.Length -eq 19999 -and $bodyOut.EndsWith('[обрезано]') -and (ConvertTo-RelaySafeText $bodyOut) -ceq $bodyOut) {
+            Pass 'Send-StepLog: суррогатная пара на границе 20000 не разрезается'
+        } else { Fail ('Send-StepLog суррогат: len={0}' -f $bodyOut.Length) }
+        $script:CapturedRpcBody = $null
+        $null = Send-StepLog -TaskId 'task-1' -Action 'ps' -Status 'ok' -Output ('z' * 9000) -Ms 1
+        $bodyOut = [string]$script:CapturedRpcBody.p_output
+        if ($bodyOut -ceq ('z' * 9000)) { Pass 'Send-StepLog: 9000 без обрезки' }
+        else { Fail ('Send-StepLog 9000: len={0}' -f $bodyOut.Length) }
+    } catch { Fail ('Send-StepLog суррогат/9000: ' + $_.Exception.Message) }
+}
+
+function Check-JobOutputLimits {
+    Section 'job logs/status: лимиты журнала и сводки (без сети)'
+    $jobId = ''
+    try {
+        $code = "import sys,time; sys.stdout.write('stdout-start-' + 'a' * 14000 + 'stdout-end'); sys.stderr.write('stderr-start-' + 'b' * 14000 + 'stderr-end'); sys.stdout.flush(); sys.stderr.flush(); time.sleep(20)"
+        $r = Invoke-PythonStep @{ code = $code; timeout = 2 }
+        $jobId = [string]$r.job
+        if ($r.status -ne 'timeout' -or -not $jobId) { throw ('задание не ушло в фон: status={0} job={1} out="{2}"' -f $r.status, $jobId, (Sub $r.output 200)) }
+        $logsBoth = Invoke-JobStep @{ op = 'logs'; id = $jobId }
+        $bothText = [string]$logsBoth.output
+        if ($logsBoth.status -eq 'ok' -and $bothText.Length -le 20000 -and $bothText.Contains('stdout-end') -and $bothText.Contains('stderr-end') -and $bothText.IndexOf('stdout-start-') -lt 0 -and $bothText.IndexOf('stderr-start-') -lt 0 -and $bothText.Contains('stdout обрезан: показан хвост из 14023 B')) {
+            Pass ('job logs (оба потока): суммарно ' + $bothText.Length + ' <= 20000, хвост stderr не потерян')
+        } else { Fail ('job logs оба: status={0} len={1} out="{2}"' -f $logsBoth.status, $bothText.Length, (Sub $bothText 300)) }
+        $logsErr = Invoke-JobStep @{ op = 'logs'; id = $jobId; stream = 'stderr' }
+        $errText = [string]$logsErr.output
+        if ($logsErr.status -eq 'ok' -and $errText.Length -le 20000 -and $errText.Contains('stderr-start-') -and $errText.Contains('stderr-end')) {
+            Pass 'job logs (один поток): бюджет целиком одному потоку'
+        } else { Fail ('job logs stderr: status={0} len={1} out="{2}"' -f $logsErr.status, $errText.Length, (Sub $errText 300)) }
+        $status = Invoke-JobStep @{ op = 'status'; id = $jobId }
+        $statusText = [string]$status.output
+        if ($status.status -eq 'ok' -and $statusText.Length -le 6000 -and $statusText.Contains('stdout-end') -and $statusText.IndexOf('stdout-start-') -lt 0) {
+            Pass ('job status: сводка ' + $statusText.Length + ' <= 6000 (хвост — половина result-лимита)')
+        } else { Fail ('job status: status={0} len={1} out="{2}"' -f $status.status, $statusText.Length, (Sub $statusText 300)) }
+        $compactLogs = ConvertTo-CompactTaskResult @{ status = 'ok'; steps = @(@{ action = 'job'; status = 'ok'; output = $bothText }) }
+        if ($compactLogs.output.Length -le 6000 -and $compactLogs.output.EndsWith('[обрезано]')) {
+            Pass 'job logs в result.output: прежние 6000 с пометкой'
+        } else { Fail ('job logs compact: len={0}' -f $compactLogs.output.Length) }
+    } catch { Fail ('job limits: ' + $_.Exception.Message) }
+    try {
+        if ($jobId) {
+            $cancel = Invoke-JobStep @{ op = 'cancel'; id = $jobId }
+            $after = Get-RelayJobInfo $jobId
+            if ($cancel.status -eq 'ok' -and $after.state -eq 'cancelled') { Pass 'job limits: задание отменено после проверки' }
+            else { Fail ('job limits cancel: status={0} state={1}' -f $cancel.status, $after.state) }
+            Remove-RelayJobDir $jobId
+        }
+    } catch { Fail ('job limits cancel: ' + $_.Exception.Message) }
 }
 
 function Check-Transfer {
@@ -1107,7 +1323,8 @@ $script:MigratedFile = Join-Path $script:HomeDir 'migrated.flag'
 $script:ProfileName = 'default'
 $script:ProfilesRoot = Join-Path (Join-Path $env:USERPROFILE 'relay') 'profiles'
 $script:MutexName = 'relay-agent'
-$script:MaxOutput = 12000
+$script:MaxOutput = 6000
+$script:MaxStepOutput = 20000
 $script:Quiet = $true
 $script:HostId = $env:COMPUTERNAME
 $script:Plugins = @()
@@ -1152,6 +1369,9 @@ try {
         . (Join-Path $RepoRoot 'bridge/transfer.ps1')
         Check-Computers
         Check-Profiles
+        Check-StepOutputLimits
+        Check-StepLogProtection
+        Check-JobOutputLimits
         Check-Transfer
         Check-CoreFunctions
         Check-Update
