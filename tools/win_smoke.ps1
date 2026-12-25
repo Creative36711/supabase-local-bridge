@@ -465,8 +465,11 @@ function Check-StepOutputLimits {
         }
     } catch { Fail ('Limit-RelayOutput: ' + $_.Exception.Message) }
 
-    # Сквозной путь без сети: настоящий ps-шаг через Invoke-Task, а Send-StepLog
-    # перехвачен локальной подменой этой проверки (не течёт в остальные).
+    # Сквозной путь без сети: настоящий python-шаг через Invoke-Task (для
+    # ps/python/exec дальше один общий Join-StepRun; прямой ps в процессе
+    # smoke невозможен — функции ядра грузятся из AST без $PSScriptRoot, а
+    # ps идёт в smoke через CLI-процесс). Send-StepLog перехвачен локальной
+    # подменой этой проверки (не течёт в остальные).
     # Один и тот же вывод проверяем в трёх местах: журнал relay_steps,
     # локальный steps[].output и компактный result.output вызывающей стороне.
     function Send-StepLog {
@@ -476,14 +479,14 @@ function Check-StepOutputLimits {
     }
     function Stop-TaskChildren { return @{ killed = 0; kept = 0 } }
     $cases = @(
-        @{ name = 'короткий (<6000)'; code = "[Console]::Out.Write('short-output')"; kind = 'short' },
-        @{ name = 'средний (6000-20000)'; code = "[Console]::Out.Write('x' * 9000)"; kind = 'mid' },
-        @{ name = 'длинный (>20000)'; code = "[Console]::Out.Write('y' * 25000)"; kind = 'long' }
+        @{ name = 'короткий (<6000)'; code = "import sys; sys.stdout.write('short-output')"; kind = 'short' },
+        @{ name = 'средний (6000-20000)'; code = "import sys; sys.stdout.write('x' * 9000)"; kind = 'mid' },
+        @{ name = 'длинный (>20000)'; code = "import sys; sys.stdout.write('y' * 25000)"; kind = 'long' }
     )
     foreach ($case in $cases) {
         try {
             $script:CapturedStepLog = $null
-            $task = @{ id = [guid]::NewGuid().ToString(); steps = @(@{ action = 'ps'; code = $case.code }) }
+            $task = @{ id = [guid]::NewGuid().ToString(); steps = @(@{ action = 'python'; code = $case.code }) }
             $result = Invoke-Task -Task $task
             $local = [string]$result.steps[0].output
             $logged = [string]$script:CapturedStepLog
