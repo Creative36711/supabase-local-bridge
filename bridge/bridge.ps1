@@ -53,7 +53,8 @@ $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
 
 $script:RelayVersion = ''   # заполняется из bridge/version.json ниже
-$script:MaxOutput    = 6000
+$script:MaxOutput    = 6000    # прежний предел result.output: компактный ответ вызывающей стороне и локальный steps[].output
+$script:MaxStepOutput = 20000 # предел журнала relay_steps: relay_step в БД режет left(...,20000) в db/channel.sql и db/multi-pc.sql
 
 # корень рабочей копии = родитель каталога bridge
 $script:RepoDir = $PSScriptRoot
@@ -1037,7 +1038,13 @@ function Invoke-Task {
         $elapsed = [int]((Get-Date) - $started).TotalMilliseconds
 
         $text = [string]$r.output
-        if ($text.Length -gt $script:MaxOutput) { $text = $text.Substring(0, $script:MaxOutput) + "`n...[обрезано]" }
+        # Один вывод — два предела. В журнал relay_steps уходит текст до
+        # MaxStepOutput (20000, предел БД), а в локальный result.steps[].output
+        # остаётся прежний MaxOutput (6000): компактный result.output при этом
+        # не растёт (его режет ConvertTo-CompactTaskResult), вызывающая сторона
+        # не получает неожиданно больше, чем раньше.
+        $logText = Limit-RelayOutput $text (Get-RelayStepOutputLimit)
+        $text = Limit-RelayOutput $text (Get-RelayResultOutputLimit)
 
         $entry = [ordered]@{ action = $name; status = [string]$r.status; output = $text; ms = $elapsed }
         if ($script:CurrentStepTitle) { $entry['title'] = $script:CurrentStepTitle }
@@ -1050,7 +1057,7 @@ function Invoke-Task {
         $result.steps += $entry
 
         if (-not $Local -and $Task.id) {
-            $mine = Send-StepLog -TaskId ([string]$Task.id) -Action $name -Status ([string]$r.status) -Output $text -Ms $elapsed -Title $script:CurrentStepTitle
+            $mine = Send-StepLog -TaskId ([string]$Task.id) -Action $name -Status ([string]$r.status) -Output $logText -Ms $elapsed -Title $script:CurrentStepTitle
             # сервер сказал "это уже не твоя задача": аренда истекла и её забрал
             # другой мост или другой агент. Работать дальше нельзя: свой отчёт
             # всё равно не примут, а следующий шаг испортит чужой результат.

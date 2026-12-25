@@ -420,7 +420,7 @@ function Check-Profiles {
             Pass 'компактный result: сводка шагов + один вывод'
         } else { Fail ('компактный result: ' + (ConvertTo-Json -InputObject $compact -Depth 10 -Compress)) }
         $single = ConvertTo-CompactTaskResult @{ status = 'ok'; steps = @(@{ action = 'ps'; status = 'ok'; output = ('y' * 9000) }) }
-        if ($single.output.Length -le 6020 -and $single.output.EndsWith('[обрезано]')) {
+        if ($single.output.Length -le 6000 -and $single.output.EndsWith('[обрезано]')) {
             Pass 'компактный result: длинный вывод обрезается'
         } else { Fail 'компактный result не обрезает длинный вывод' }
     } catch { Fail ('профили: ' + $_.Exception.Message) }
@@ -438,6 +438,71 @@ function Check-Profiles {
         $script:LogDir = $saved.logdir
         $script:LogFile = $saved.logfile
         $script:MigratedFile = $saved.migrated
+    }
+}
+
+function Check-StepOutputLimits {
+    Section 'вывод шагов: relay_steps до 20000, result.output прежние 6000 (без сети)'
+    try {
+        $marker = '[обрезано]'
+        $short = Limit-RelayOutput ('a' * 5000) 20000
+        $midLog = Limit-RelayOutput ('b' * 9000) 20000
+        $midResult = Limit-RelayOutput ('b' * 9000) 6000
+        $longLog = Limit-RelayOutput ('c' * 25000) 20000
+        $longResult = Limit-RelayOutput ('c' * 25000) 6000
+        $exact = Limit-RelayOutput ('d' * 20000) 20000
+        $over = Limit-RelayOutput ('d' * 20001) 20000
+        if ($short.Length -eq 5000 -and $short.IndexOf($marker) -lt 0 -and
+            $midLog.Length -eq 9000 -and $midLog.IndexOf($marker) -lt 0 -and
+            $midResult.Length -eq 6000 -and $midResult.EndsWith($marker) -and $midResult.StartsWith('b' * 100) -and
+            $longLog.Length -eq 20000 -and $longLog.EndsWith($marker) -and
+            $longResult.Length -eq 6000 -and $longResult.EndsWith($marker) -and
+            $exact.Length -eq 20000 -and $exact.IndexOf($marker) -lt 0 -and
+            $over.Length -eq 20000 -and $over.EndsWith($marker)) {
+            Pass 'Limit-RelayOutput: <6000 без пометки, 6000-20000 в журнал целиком, >20000 с пометкой внутри предела'
+        } else {
+            Fail ('Limit-RelayOutput: short={0} midLog={1} midResult={2} longLog={3} longResult={4} exact={5} over={6}' -f $short.Length, $midLog.Length, $midResult.Length, $longLog.Length, $longResult.Length, $exact.Length, $over.Length)
+        }
+    } catch { Fail ('Limit-RelayOutput: ' + $_.Exception.Message) }
+
+    # Сквозной путь без сети: настоящий ps-шаг через Invoke-Task, а Send-StepLog
+    # перехвачен локальной подменой этой проверки (не течёт в остальные).
+    # Один и тот же вывод проверяем в трёх местах: журнал relay_steps,
+    # локальный steps[].output и компактный result.output вызывающей стороне.
+    function Send-StepLog {
+        param([string]$TaskId, [string]$Action, [string]$Status, [string]$Output, [int]$Ms, [string]$Title = '')
+        $script:CapturedStepLog = $Output
+        return $true
+    }
+    function Stop-TaskChildren { return @{ killed = 0; kept = 0 } }
+    $cases = @(
+        @{ name = 'короткий (<6000)'; code = "[Console]::Out.Write('short-output')"; kind = 'short' },
+        @{ name = 'средний (6000-20000)'; code = "[Console]::Out.Write('x' * 9000)"; kind = 'mid' },
+        @{ name = 'длинный (>20000)'; code = "[Console]::Out.Write('y' * 25000)"; kind = 'long' }
+    )
+    foreach ($case in $cases) {
+        try {
+            $script:CapturedStepLog = $null
+            $task = @{ id = [guid]::NewGuid().ToString(); steps = @(@{ action = 'ps'; code = $case.code }) }
+            $result = Invoke-Task -Task $task
+            $local = [string]$result.steps[0].output
+            $logged = [string]$script:CapturedStepLog
+            $compact = ConvertTo-CompactTaskResult $result
+            $compactOut = [string]$compact.output
+            $caseOk = $false
+            if ($case.kind -eq 'short') {
+                $caseOk = ($result.status -eq 'ok' -and $logged.Trim() -eq 'short-output' -and $local.Trim() -eq 'short-output' -and $compactOut.Trim() -eq 'short-output' -and $logged.IndexOf('обрезано') -lt 0)
+            } elseif ($case.kind -eq 'mid') {
+                $caseOk = ($result.status -eq 'ok' -and $logged.Trim().Length -eq 9000 -and $logged.IndexOf('обрезано') -lt 0 -and $local.Length -le 6000 -and $local.EndsWith('[обрезано]') -and $compactOut.Length -le 6000 -and $compactOut.EndsWith('[обрезано]'))
+            } else {
+                $caseOk = ($result.status -eq 'ok' -and $logged.Length -le 20000 -and $logged.IndexOf('обрезано') -ge 0 -and $logged.StartsWith('y') -and $local.Length -le 6000 -and $local.EndsWith('[обрезано]') -and $compactOut.Length -le 6000 -and $compactOut.EndsWith('[обрезано]'))
+            }
+            if ($caseOk) {
+                Pass ('вывод шага ' + $case.name + ': relay_steps=' + $logged.Length + ', локальный=' + $local.Length + ', result.output=' + $compactOut.Length)
+            } else {
+                Fail ('вывод шага ' + $case.name + ': status={0} relay_steps={1} локальный={2} result.output={3} журнал="{4}"' -f $result.status, $logged.Length, $local.Length, $compactOut.Length, (Sub $logged 200))
+            }
+        } catch { Fail ('вывод шага ' + $case.name + ': ' + $_.Exception.Message) }
     }
 }
 
@@ -1107,7 +1172,8 @@ $script:MigratedFile = Join-Path $script:HomeDir 'migrated.flag'
 $script:ProfileName = 'default'
 $script:ProfilesRoot = Join-Path (Join-Path $env:USERPROFILE 'relay') 'profiles'
 $script:MutexName = 'relay-agent'
-$script:MaxOutput = 12000
+$script:MaxOutput = 6000
+$script:MaxStepOutput = 20000
 $script:Quiet = $true
 $script:HostId = $env:COMPUTERNAME
 $script:Plugins = @()
@@ -1152,6 +1218,7 @@ try {
         . (Join-Path $RepoRoot 'bridge/transfer.ps1')
         Check-Computers
         Check-Profiles
+        Check-StepOutputLimits
         Check-Transfer
         Check-CoreFunctions
         Check-Update

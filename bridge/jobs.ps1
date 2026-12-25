@@ -1251,15 +1251,22 @@ function Invoke-JobStep {
 
 # ------------------------------------------------------- шаг: общий ребёнок ----
 function Limit-StepText {
-    <# Ограничение текста шага. Полный вывод лежит в файле задания, поэтому
-       обрезанный ответ всегда говорит, где искать остальное. #>
+    <# Ограничение текста шага пределом журнала relay_steps (20000), а не
+       compact-пределом result.output (6000): прежняя обрезка здесь теряла
+       вывод ps/python/exec до Invoke-Task, и в relay_steps доходило только
+       6000 даже там, где БД разрешает 20000. Полный вывод лежит в файле
+       задания, поэтому обрезанный ответ говорит, где искать остальное;
+       пометка — внутри предела. #>
     param([string]$Text, $Run = $null)
     if ($null -eq $Text) { return '' }
-    if ($Text.Length -le $script:MaxOutput) { return $Text }
+    $limit = Get-RelayStepOutputLimit
+    if ($Text.Length -le $limit -and -not ($Run -and $Run.truncated)) { return $Text }
     $note = "`n...[обрезано"
     if ($Run -and $Run.logDir) { $note += ': полный вывод в ' + [string]$Run.logDir }
     $note += ']'
-    return ($Text.Substring(0, $script:MaxOutput) + $note)
+    if ($note.Length -ge $limit) { return (Limit-RelayOutput $Text $limit) }
+    $keep = [Math]::Min($Text.Length, $limit - $note.Length)
+    return ($Text.Substring(0, $keep) + $note)
 }
 
 function Join-StepRun {
@@ -1388,8 +1395,12 @@ function Invoke-LongChild {
     }
 
     $meta = Get-RelayJobMeta $jobId
-    $outInfo = Read-RelayJobLogText -LogPath (Join-Path (Get-RelayJobDir $jobId) 'stdout.log') -CodePage $OutCodePage -MaxChars $script:MaxOutput
-    $errInfo = Read-RelayJobLogText -LogPath (Join-Path (Get-RelayJobDir $jobId) 'stderr.log') -CodePage $ErrCodePage -MaxChars $script:MaxOutput
+    # Хвост каждого потока читаем до предела журнала, а не compact-предела:
+    # итог всё равно обрежут Limit-StepText/Invoke-Task с пометкой, зато вывод
+    # между 6000 и 20000 доходит до relay_steps, а обрезанный сверх того
+    # остаётся целиком в файле задания (каталог при truncated не удаляется).
+    $outInfo = Read-RelayJobLogText -LogPath (Join-Path (Get-RelayJobDir $jobId) 'stdout.log') -CodePage $OutCodePage -MaxChars (Get-RelayStepOutputLimit)
+    $errInfo = Read-RelayJobLogText -LogPath (Join-Path (Get-RelayJobDir $jobId) 'stderr.log') -CodePage $ErrCodePage -MaxChars (Get-RelayStepOutputLimit)
     $exitCode = $null
     if ($meta) { $exitCode = Get-RelayJobField $meta 'exit_code' $null }
     if ($detached) { $exitCode = $null }

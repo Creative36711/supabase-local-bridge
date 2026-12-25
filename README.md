@@ -103,7 +103,7 @@ select id, target_host from relay_dispatch(
 
 -- забрать результат одним вызовом (ждёт до 45 секунд, без серии опросов)
 select status, target_host, claimed_by, result, error from relay_wait('<id>', 45);
--- полный вывод шагов (в relay_tasks.result лежит только сводка и последний вывод)
+-- вывод шагов из relay_steps: до 20 000 символов на шаг, с пометкой ...[обрезано], если обрезан (в relay_tasks.result — только сводка и последний вывод до 6000)
 select action, status, ms, left(output, 400) from relay_steps
  where task_id = '<id>' order by id;
 ```
