@@ -870,7 +870,11 @@ function Format-RelayJobInfo {
     if ($Info.duplicate_of) { $lines += ('  такая же команда уже выполнялась как ' + $Info.duplicate_of) }
 
     if ($Tail -gt 0) {
-        $outInfo = Read-RelayJobLogText -LogPath (Join-Path $Info.log_dir 'stdout.log') -CodePage $Info.stdout_codepage -TailLines $Tail -MaxChars ([Math]::Max(1000, [int]($script:MaxOutput / 2)))
+        # Сводка (status/wait/cancel): хвост stdout — половина предела
+        # result.output, чтобы весь ответ целиком помещался в result.output
+        # вызывающей стороны (6000); журналу (20000) он тем более не обрежется.
+        # Полный хвост — только через op=logs (см. Invoke-JobStep).
+        $outInfo = Read-RelayJobLogText -LogPath (Join-Path $Info.log_dir 'stdout.log') -CodePage $Info.stdout_codepage -TailLines $Tail -MaxChars ([Math]::Max(1000, [int]((Get-RelayResultOutputLimit) / 2)))
         if ($outInfo.text.Trim()) {
             $lines += '  последние строки stdout:'
             foreach ($line in @($outInfo.text -split "`r?`n")) { $lines += ('    ' + $line) }
@@ -966,7 +970,15 @@ function Read-RelayJobLogText {
         }
     }
     if ($MaxChars -gt 0 -and $text.Length -gt $MaxChars) {
-        $text = $text.Substring($text.Length - $MaxChars)
+        $cutAt = $text.Length - $MaxChars
+        # Хвост не должен начинаться с младшего суррогата разрезанной пары:
+        # такой символ санитайзер заменил бы на '?', а пара целиком всё равно
+        # уже потеряна за границей хвоста — честнее начать со следующего символа.
+        if ($cutAt -gt 0 -and $cutAt -lt $text.Length) {
+            $firstKept = [int][char]$text[$cutAt]
+            if ($firstKept -ge 0xDC00 -and $firstKept -le 0xDFFF) { $cutAt++ }
+        }
+        $text = $text.Substring($cutAt)
         $result.truncated = $true
     }
     $result.text = $text
@@ -1196,21 +1208,30 @@ function Invoke-JobStep {
             if ($Step.tail) { try { $tail = [Math]::Max(1, [int]$Step.tail) } catch { } }
             $which = 'both'
             if ($Step.stream) { $which = ([string]$Step.stream).ToLowerInvariant() }
+            # Хвост внутри предела журнала (20000) целиком: прежние 6000 на
+            # поток давали до ~12600, и Invoke-Task обрезал ответ с начала,
+            # теряя хвост stderr. Один поток получает весь бюджет минус
+            # резерв на заголовок и пометки, оба потока делят бюджет пополам.
+            # В result.output вызывающей стороны ответ обрежется до 6000 —
+            # там по контракту только сводка, полный ответ читается из журнала.
+            $logLimit = Get-RelayStepOutputLimit
+            $streamBudget = $logLimit - 2048
+            if ($which -eq 'both') { $streamBudget = [int](($logLimit - 2048) / 2) }
             $parts = @()
             $parts += (Format-RelayJobInfo $info)
             if ($which -eq 'both' -or $which -eq 'stdout') {
-                $outInfo = Read-RelayJobLogText -LogPath (Join-Path $info.log_dir 'stdout.log') -CodePage $info.stdout_codepage -TailLines $tail -MaxChars $script:MaxOutput
+                $outInfo = Read-RelayJobLogText -LogPath (Join-Path $info.log_dir 'stdout.log') -CodePage $info.stdout_codepage -TailLines $tail -MaxChars $streamBudget
                 $parts += '  --- stdout (последние ' + $tail + ' строк) ---'
                 if ($outInfo.text) { $parts += $outInfo.text } else { $parts += '(пусто)' }
-                if ($outInfo.truncated) { $parts += ('[stdout обрезан: показан хвост из ' + $outInfo.bytes + ' B; полный файл: ' + (Join-Path $info.log_dir 'stdout.log') + ']') }
+                if ($outInfo.truncated) { $parts += ('[stdout обрезан: показан хвост из ' + $outInfo.bytes + ' B; полный файл: ' + (Join-Path $info.log_dir 'stdout.log') + ' (пока каталог не вытеснен ротацией)]') }
             }
             if ($which -eq 'both' -or $which -eq 'stderr') {
-                $errInfo = Read-RelayJobLogText -LogPath (Join-Path $info.log_dir 'stderr.log') -CodePage $info.stderr_codepage -TailLines $tail -MaxChars $script:MaxOutput
+                $errInfo = Read-RelayJobLogText -LogPath (Join-Path $info.log_dir 'stderr.log') -CodePage $info.stderr_codepage -TailLines $tail -MaxChars $streamBudget
                 $parts += '  --- stderr (последние ' + $tail + ' строк) ---'
                 if ($errInfo.text) { $parts += $errInfo.text } else { $parts += '(пусто)' }
-                if ($errInfo.truncated) { $parts += ('[stderr обрезан: показан хвост из ' + $errInfo.bytes + ' B; полный файл: ' + (Join-Path $info.log_dir 'stderr.log') + ']') }
+                if ($errInfo.truncated) { $parts += ('[stderr обрезан: показан хвост из ' + $errInfo.bytes + ' B; полный файл: ' + (Join-Path $info.log_dir 'stderr.log') + ' (пока каталог не вытеснен ротацией)]') }
             }
-            return (Reply 'ok' ($parts -join "`n") @{ job = $id })
+            return (Reply 'ok' (Limit-RelayOutput ($parts -join "`n") $logLimit) @{ job = $id })
         }
         'wait' {
             $waitFor = 60
@@ -1254,19 +1275,15 @@ function Limit-StepText {
     <# Ограничение текста шага пределом журнала relay_steps (20000), а не
        compact-пределом result.output (6000): прежняя обрезка здесь теряла
        вывод ps/python/exec до Invoke-Task, и в relay_steps доходило только
-       6000 даже там, где БД разрешает 20000. Полный вывод лежит в файле
-       задания, поэтому обрезанный ответ говорит, где искать остальное;
-       пометка — внутри предела. #>
+       6000 даже там, где БД разрешает 20000. Пометка общая и путь не
+       обещает: каталог задания может быть удалён (короткий шаг без обрезки
+       его не оставляет, оставленные каталоги вытесняет ротация), поэтому
+       доступность лога из сохранённого текста шага не гарантируется. #>
     param([string]$Text, $Run = $null)
     if ($null -eq $Text) { return '' }
     $limit = Get-RelayStepOutputLimit
-    if ($Text.Length -le $limit -and -not ($Run -and $Run.truncated)) { return $Text }
-    $note = "`n...[обрезано"
-    if ($Run -and $Run.logDir) { $note += ': полный вывод в ' + [string]$Run.logDir }
-    $note += ']'
-    if ($note.Length -ge $limit) { return (Limit-RelayOutput $Text $limit) }
-    $keep = [Math]::Min($Text.Length, $limit - $note.Length)
-    return ($Text.Substring(0, $keep) + $note)
+    $wasTruncated = [bool]($Run -and $Run.truncated)
+    return (Limit-RelayOutput $Text $limit -WasTruncated:$wasTruncated)
 }
 
 function Join-StepRun {
@@ -1319,7 +1336,7 @@ function Format-RelayTimeoutRun {
     $head = @()
     if ($Stopped) {
         $head += '[таймаут: ожидание истекло, задание остановлено; код возврата программы неизвестен]'
-        $head += '[вывод неполный: показан хвост, полный лог сохранён в файле ниже]'
+        $head += '[вывод неполный: показан хвост; полный лог — в файле задания (путь ниже, пока каталог не вытеснен ротацией)]'
     } else {
         $head += '[таймаут: ожидание истекло, задание продолжает работать]'
         $head += '[результат неизвестен: сначала job status / job logs / job wait, повторять команду пока нельзя]'
@@ -1434,9 +1451,13 @@ function Invoke-LongChild {
         warning        = $warning
     }
 
-    # Синхронный шаг не оставляет мусора: каталог задания нужен только тогда,
-    # когда вывод не влез в ответ и за полным логом надо идти в файл.
-    if (-not $detached -and -not $run.truncated) {
+    # Синхронный шаг не оставляет мусора только если вывод целиком поместился
+    # в ответ: не обрезан по потокам И объединённый текст не обрежет
+    # Limit-StepText (stdout и stderr по отдельности могут влезть в предел
+    # потока, а вместе — нет; запас 512 — на разделители и служебные строки).
+    # Иначе каталог остаётся: полные логи лежат в нём, пока ротация не вытеснила.
+    $fitsWhole = (($outInfo.text.Length + $errInfo.text.Length + 512) -le (Get-RelayStepOutputLimit))
+    if (-not $detached -and -not $run.truncated -and $fitsWhole) {
         Remove-RelayJobDir $jobId
         # ссылки на вычищенное задание в результате быть не должно
         $run.job = ''

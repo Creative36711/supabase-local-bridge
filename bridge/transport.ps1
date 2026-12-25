@@ -54,14 +54,24 @@ function Limit-RelayOutput {
     <# Обрезает текст строго под предел $Limit, включая пометку об обрезке.
        Пометка внутри предела обязательна: relay_step в БД режет вывод
        left(...,20000), и пометка снаружи предела была бы срезана молча,
-       оставив обрезанный текст без следа обрезки. #>
-    param([AllowNull()][string]$Text, [int]$Limit)
+       оставив обрезанный текст без следа обрезки. Граница обрезки не
+       разрезает суррогатную пару: висячий высокий суррогат в конце
+       оставленного префикса отбрасывается, иначе пара превратилась бы в
+       одиночный суррогат, который санитайзер потом заменил бы на '?'.
+       -WasTruncated: текст уже обрезан раньше (хвост лога), хотя его длина
+       в пределе, — пометку всё равно поставить внутри предела. #>
+    param([AllowNull()][string]$Text, [int]$Limit, [switch]$WasTruncated)
     if ($null -eq $Text -or $Text.Length -eq 0) { return [string]$Text }
     $marker = "`n...[обрезано]"
     if ($Limit -le 0) { $Limit = 20000 }
-    if ($Text.Length -le $Limit) { return $Text }
+    if ($Text.Length -le $Limit -and -not $WasTruncated) { return $Text }
     if ($Limit -le $marker.Length) { return $marker.Substring(0, $Limit) }
-    return $Text.Substring(0, $Limit - $marker.Length) + $marker
+    $keep = [Math]::Min($Text.Length, $Limit - $marker.Length)
+    if ($keep -gt 0 -and $keep -lt $Text.Length) {
+        $lastKept = [int][char]$Text[$keep - 1]
+        if ($lastKept -ge 0xD800 -and $lastKept -le 0xDBFF) { $keep-- }
+    }
+    return $Text.Substring(0, $keep) + $marker
 }
 
 function Get-RelayStepOutputLimit {
